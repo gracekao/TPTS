@@ -16,3 +16,4 @@ ptat_cli_check.csv
 __pycache__/
 tools/
 .vscode/
+.github/

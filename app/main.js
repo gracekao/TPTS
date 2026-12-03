@@ -5,7 +5,7 @@ const wsHost = window.location.host || '127.0.0.1:8080';
 const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
 const socket = new WebSocket(`${wsProtocol}://${wsHost}/ws`);
 // Must match tptsVersion in proxy/main.go.
-const TPTS_APP_VERSION = '2026.11.25-1';
+const TPTS_APP_VERSION = '2026.12.03-2';
 let backendVersionChecked = false;
 // Per-second sampler output; kept out of the System Log during stress tests.
 const TELEMETRY_STREAM_LINE = /^(TPTS_SAMPLE|TPTS_THERMAL_ZONE|RAPL_SAMPLE|CPU_LIMIT_SAMPLE)/;
@@ -48,7 +48,6 @@ let fanControlRenderedCount = -1;
 let halFanDevices = [];
 // Number of CdevRequest bindings to TFN* in the active thermal_info_config.json (null = unknown).
 let halFanBoundSensors = null;
-let fanModeOptionsGovernor = null;
 // ACPI _FPS reference table per TFN device: [{ pct, rpm }] (coreboot fan_perf, often generic).
 const halFanFpsTable = {};
 // Measured duty% -> RPM points per TFN device, learned from steady-state samples.
@@ -100,13 +99,32 @@ let thermalJsonLoadBuffer = '';
 let thermalJsonLoading = false;
 let thermalJsonApplyBuffer = '';
 let thermalJsonApplying = false;
-let thermalFanFloorTimer = null;
-let pendingThermalFanFloorTimeoutSeconds = null;
+let thermalJsonEditorDismissed = false;
 let pendingFanFloorVerify = null;
+let pendingVerifyNetworkCheck = null;
+let pendingVerifyStart = null;
+let verifyPreparationControls = null;
 let fanFloorRestoring = false;
+// Fan value set in Manual Tune: 'pending' until an Apply & Verify run passes, then 'kept'. A failed run returns to `previous`.
+let fanHold = null;
+// Thermal HAL fan operation waiting for the backend: { type: 'set' | 'keep' | 'release', hold }.
+let fanHoldOp = null;
+let fanHoldExpiryTimer = null;
+const FAN_HOLD_UNVERIFIED_SECONDS = 1800;
+// JSON the user just saved; becomes the known device content once the backend confirms it.
+let pendingThermalJsonSaveText = '';
+// Whether the device reaches the WebGL Aquarium host (null until checked).
+let deviceOnline = null;
+// A fan hold left by an earlier session is adopted once per connection: it must be in the loaded JSON and,
+// per the inventory, in the file the Thermal HAL is actually using (the loaded copy can outlive a reboot).
+let loadedHalFanHold = null;
+let halFanHoldOnDevice = null;
+let fanHoldAdoptionDone = false;
 let thermalJsonPreviewOnly = false;
 let autoTuneDryRun = null;
 let autoTuneResult = null;
+// Multi-run Auto Tune: { runs, completed: [], startingPl1, ... }; autoTuneDryRun is the run in progress.
+let autoTuneSession = null;
 let thermalTuneSamples = [];
 let thermalTuneFirstSampleAt = null;
 let thermalTunePeaks = {};
@@ -221,14 +239,30 @@ function switchSidebarTab(tabName) {
 function syncAutoTuneStartHint() {
     const hintEl = document.getElementById('auto-tune-start-pl1');
     if (!hintEl) return;
-    const pl1 = Number(document.getElementById('tune-pl1')?.value);
-    hintEl.innerText = Number.isFinite(pl1) && pl1 > 0 ? `${formatPowerWatts(pl1)} W` : '-- W';
+    const inputPl1 = Number(document.getElementById('tune-pl1')?.value);
+    const effectivePl1 = getAutoTuneStartingPl1();
+    hintEl.innerText = Number.isFinite(effectivePl1) && effectivePl1 > 0 ? `${formatPowerWatts(effectivePl1)} W` : '-- W';
+    hintEl.title = Number.isFinite(inputPl1) && Number.isFinite(effectivePl1) && effectivePl1 < inputPl1 - 0.001
+        ? `Using effective Now ${formatPowerWatts(effectivePl1)} W instead of the ${formatPowerWatts(inputPl1)} W Manual Tune input.`
+        : 'Using the Manual Tune PL1 input; the current effective Now value is not lower.';
+}
+
+function getAutoTuneStartingPl1() {
+    const inputPl1 = Number(document.getElementById('tune-pl1')?.value);
+    if (!Number.isFinite(inputPl1) || inputPl1 <= 0) return null;
+    const telemetryFresh = latestTelemetryAt > 0 && Date.now() - latestTelemetryAt <= 5000;
+    if (!telemetryFresh || !Number.isFinite(latestPl1) || latestPl1 <= 0) return inputPl1;
+    const step = powerLimitStep();
+    const effectiveNow = Number.isFinite(step) && step > 0
+        ? Math.round(latestPl1 / step) * step
+        : latestPl1;
+    return Math.min(inputPl1, effectiveNow);
 }
 
 function renderPowerLimitDefaultsHint() {
     const hintEl = document.getElementById('pl-defaults-hint');
     if (!hintEl) return;
-    const values = [tuningDefaults.pl1, tuningDefaults.pl2, tuningDefaults.pl4];
+    const values = [tuningDefaults.pl1, tuningDefaults.pl2];
     hintEl.innerText = values.every((value) => Number.isFinite(value)) ? `(${values.map(formatPowerWatts).join(' / ')} W)` : '';
 }
 
@@ -395,9 +429,9 @@ function renderThermalZoneMetric(zoneIndex, zoneType, rawTemperature) {
     updateThermalZoneChart(metricKey, temperature);
 }
 
-// 'thermal-hal' when the kernel exposes a TFN* cooling device (the HAL owns the fan), else 'ec' or 'none'.
+// 'thermal-hal' only when the active Thermal HAL JSON drives a multi-state TFN* cooling device; otherwise the EC owns the fan.
 function fanGovernor() {
-    if (halFanDevices.length > 0) return 'thermal-hal';
+    if (halFanBoundSensors > 0 && halFanDevices.length > 0) return 'thermal-hal';
     return detectedFanCount > 0 ? 'ec' : 'none';
 }
 
@@ -425,21 +459,6 @@ function halFanCurve(device) {
     }
     points.sort((a, b) => a.pct - b.pct);
     return points;
-}
-
-function halFanRpmToDuty(device, rpm) {
-    if (!(rpm > 0)) return 0;
-    const points = halFanCurve(device);
-    if (points.length < 2) return Math.min(100, Math.round(rpm / 60));
-    for (let index = 1; index < points.length; index++) {
-        const a = points[index - 1];
-        const b = points[index];
-        if (rpm <= b.rpm) return Math.min(100, Math.max(0, a.pct + (rpm - a.rpm) / Math.max(1, b.rpm - a.rpm) * (b.pct - a.pct)));
-    }
-    const a = points[points.length - 2];
-    const b = points[points.length - 1];
-    const slope = (b.pct - a.pct) / Math.max(1, b.rpm - a.rpm);
-    return Math.min(100, b.pct + (rpm - b.rpm) * slope);
 }
 
 function halFanDutyToRpm(device, pct) {
@@ -470,12 +489,11 @@ function updateHalFanCalibration() {
     updateHalFanInputHints();
 }
 
-function halFanTargetFromRpm(device, rpm) {
-    const duty = halFanRpmToDuty(device, rpm);
-    const step = halFanStepPercent(device) || 1;
-    const state = Math.max(0, Math.min(device.max, Math.round(duty / step)));
-    const maxRpm = halFanDutyToRpm(device, 100);
-    return { state, duty: Math.round(state * step), capped: rpm > maxRpm * 1.02, maxRpm };
+function halFanTargetFromDuty(device, duty) {
+    const step = halFanStepPercent(device);
+    if (!step || !Number.isFinite(duty) || duty < 0 || duty > 100) return null;
+    const state = Math.round(duty / step);
+    return { state, duty: Math.round(state * step) };
 }
 
 function updateHalFanInputHints() {
@@ -483,24 +501,21 @@ function updateHalFanInputHints() {
         const device = halFanDevices.find((item) => item.name === input.dataset.halCdev);
         const hint = input.parentElement?.querySelector('.fan-duty-hint');
         if (!device || !hint) return;
-        const rpm = parseFloat(input.value);
-        if (!Number.isFinite(rpm) || rpm < 0) { hint.textContent = ''; hint.classList.remove('limited-hint'); return; }
-        const target = halFanTargetFromRpm(device, rpm);
-        const measured = halFanCalibration[device.name]?.size || 0;
-        hint.classList.toggle('limited-hint', target.capped);
-        hint.textContent = target.capped
-            ? `Above the fan maximum (\u2248 ${target.maxRpm} RPM at 100% duty); will be capped at 100% (cur_state ${device.max}/${device.max}).`
-            : `\u2248 ${target.duty}% duty (cur_state ${target.state}/${device.max})${measured ? '' : ', from ACPI _FPS table'}`;
+        const target = halFanTargetFromDuty(device, parseFloat(input.value));
+        if (!target) { hint.textContent = ''; return; }
+        const calibration = halFanCalibration[device.name];
+        const source = calibration?.has(target.duty) ? 'measured on this device' : calibration?.size ? 'estimate' : 'estimate from the firmware table';
+        hint.textContent = `cur_state ${target.state}/${device.max} \u2248 ${halFanDutyToRpm(device, target.duty)} RPM (${source})`;
     });
 }
 
-// Parses "TFN1:25/50,TFN2:0/50" (or NA) from the sampler / inventory output.
+// Parses "TFN1:25/50,TFN2:0/50" (or NA) from the sampler / inventory output. On/off-only devices (max_state 1) are not fans TPTS can set.
 function applyHalFanReport(text) {
     const devices = [];
     if (text && text !== 'NA') {
         for (const part of text.split(',')) {
             const match = part.match(/^([A-Za-z0-9_-]+):(\d+)\/(\d+)$/);
-            if (match) devices.push({ name: match[1], cur: parseInt(match[2], 10), max: parseInt(match[3], 10) });
+            if (match && parseInt(match[3], 10) > 1) devices.push({ name: match[1], cur: parseInt(match[2], 10), max: parseInt(match[3], 10) });
         }
     }
     const previousGovernor = fanGovernor();
@@ -532,7 +547,7 @@ function renderFanSpeeds() {
     fanEl.innerText = lines.join('\n');
     fanEl.title = titles.join('\n');
     syncFanControlInputs();
-    renderFanAutoHint();
+    renderFanStatus();
 }
 
 // Bit layout of MSR_CORE_PERF_LIMIT_REASONS (0x64F), matching SDM Table 2-39 and PTAT naming.
@@ -694,8 +709,8 @@ function parseMmioLimitsField(text) {
     });
 }
 
-function mmioWriteCommands(pl1, pl2, pl4) {
-    return [['constraint_0', pl1], ['constraint_1', pl2], ['constraint_2', pl4]]
+function mmioWriteCommands(pl1, pl2) {
+    return [['constraint_0', pl1], ['constraint_1', pl2]]
         .filter(([, watts]) => Number.isFinite(watts) && watts > 0)
         .map(([constraint, watts]) => `[ -e ${MMIO_RAPL_DIR}/${constraint}_power_limit_uw ] && echo ${Math.round(watts * 1e6)} > ${MMIO_RAPL_DIR}/${constraint}_power_limit_uw`)
         .join('; ');
@@ -715,7 +730,7 @@ function renderPowerLimitHint(id, key, msrWatts) {
     el.classList.toggle('limited-hint', limited);
     const sources = Number.isFinite(mmio)
         ? `Effective = min(MSR ${formatPowerWatts(msrWatts)} W, MMIO ${formatPowerWatts(mmio)} W); the PMC enforces the lower one.`
-        : 'Value the device is using now (MSR 0x610 / 0x601).';
+        : 'Value the device is using now (MSR 0x610).';
     el.title = limited
         ? `The device is using ${formatPowerWatts(watts)} W, below the ${formatPowerWatts(reference)} W that TPTS applied or saved as the system default. Another controller lowered it, usually the Android thermal HAL power-cap cooling device. ${sources} See TPTS.md, "Power limit setting vs Now".`
         : sources;
@@ -733,7 +748,7 @@ function rerenderPowerLimitHints() {
         const card = document.getElementById('v-pl2-live');
         if (card) card.innerText = `${formatPowerWatts(latestPl2)} W`;
     }
-    if (Number.isFinite(latestMsrLimits.pl4)) renderPowerLimitHint('v-pl4', 'pl4', latestMsrLimits.pl4);
+    syncAutoTuneStartHint();
 }
 
 function decodeAndRenderPLFrom610(hex610) {
@@ -759,6 +774,7 @@ function decodeAndRenderPLFrom610(hex610) {
     if (pl1Card) pl1Card.innerText = `${formatPowerWatts(pl1Effective)} W`;
     if (pl2Card) pl2Card.innerText = `${formatPowerWatts(pl2Effective)} W`;
     if (v610) v610.innerText = hex610;
+    syncAutoTuneStartHint();
 
 }
 
@@ -792,36 +808,33 @@ function setThermalJsonStatus(message, isError = false) {
     statusEl.style.color = isError ? '#ff6672' : '#8990aa';
 }
 
-function clearThermalFanFloorTimer() {
-    if (thermalFanFloorTimer !== null) clearTimeout(thermalFanFloorTimer);
-    thermalFanFloorTimer = null;
-    pendingThermalFanFloorTimeoutSeconds = null;
-}
-
 function getCurrentTarget() {
     return normalizeTarget(document.getElementById('ip') ? document.getElementById('ip').value : '');
 }
 
-function loadThermalJsonConfig() {
+function loadThermalJsonConfig(showEditor = true) {
     if (!isDeviceConnected) return alert('Connect device first!');
     const target = getCurrentTarget();
     if (!target) return alert('Please enter IP or local');
-    showThermalJsonWorkspace();
+    if (showEditor) showThermalJsonWorkspace();
     setThermalJsonStatus('Loading thermal_info_config.json from device...');
     sendBackendCommand(['THERMAL_JSON_LOAD', target]);
 }
 
 function showThermalJsonWorkspace() {
+    if (thermalJsonEditorDismissed) return;
     const workspace = document.getElementById('thermal-json-workspace');
     if (workspace) workspace.hidden = false;
 }
 
 function hideThermalJsonEditor() {
+    thermalJsonEditorDismissed = true;
     const workspace = document.getElementById('thermal-json-workspace');
     if (workspace) workspace.hidden = true;
 }
 
 function openThermalJsonEditor(loadFromDevice = false) {
+    thermalJsonEditorDismissed = false;
     showThermalJsonWorkspace();
     requestAnimationFrame(() => {
         document.getElementById('thermal-json-workspace')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -906,7 +919,7 @@ function describeJsonParseError(text, error) {
 
 function applyThermalJsonConfig() {
     if (!isDeviceConnected) return alert('Connect device first!');
-    if (pendingFanFloorVerify || fanFloorRestoring) return alert('Wait for Verify fan setup or restoration to finish.');
+    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish.');
     if (thermalJsonPreviewOnly) return alert('This is a HAL overlay preview, not a complete device JSON. Load the full device JSON before saving.');
     const editor = document.getElementById('thermal-json-editor');
     const pathEl = document.getElementById('thermal-json-path');
@@ -919,21 +932,22 @@ function applyThermalJsonConfig() {
     let config;
     try { config = removeTemporaryHalFanFloors(parseThermalJsonText(editor.value).value); }
     catch (error) { return alert(`Thermal HAL JSON is invalid: ${error.message}`); }
-    clearThermalFanFloorTimer();
+    dropHalFanHold('Saving the Thermal HAL JSON');
+    pendingThermalJsonSaveText = JSON.stringify(config);
     showThermalJsonWorkspace();
     setThermalJsonStatus('Saving JSON to /data/local/tmp and restarting thermal HAL...');
-    sendBackendCommand(['THERMAL_JSON_APPLY', target, path], JSON.stringify(config));
+    sendBackendCommand(['THERMAL_JSON_APPLY', target, path], pendingThermalJsonSaveText);
 }
 
 function restoreThermalJsonDefault() {
     if (!isDeviceConnected) return alert('Connect device first!');
-    if (pendingFanFloorVerify || fanFloorRestoring) return alert('Wait for Verify fan setup or restoration to finish.');
+    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish.');
     const target = getCurrentTarget();
     const pathEl = document.getElementById('thermal-json-path');
     const path = pathEl ? pathEl.value.trim() : thermalJsonPath;
     if (!target) return alert('Please enter IP or local');
     if (!path || path === 'Not loaded') return alert('Load the target file path from device first.');
-    clearThermalFanFloorTimer();
+    dropHalFanHold('Restoring the default Thermal HAL JSON');
     showThermalJsonWorkspace();
     setThermalJsonStatus('Restoring default thermal JSON and restarting thermal HAL...');
     sendBackendCommand(['THERMAL_JSON_RESTORE_DEFAULT', target, path]);
@@ -970,8 +984,14 @@ function processThermalJsonBackendOutput(rawLog) {
             try {
                 const result = parseThermalJsonText(jsonText);
                 loadedNormalized = result.normalized;
-                editor.value = JSON.stringify(result.value, null, 2);
-                thermalJsonLoadedText = JSON.stringify(result.value);
+                // The editor and the hold base always hold the user's JSON, without the fan value TPTS added.
+                const deviceHold = JSON.parse(JSON.stringify(result.value));
+                const heldTargets = readHalFanHoldTargets(deviceHold);
+                const clean = removeTemporaryHalFanFloors(result.value);
+                editor.value = JSON.stringify(clean, null, 2);
+                thermalJsonLoadedText = JSON.stringify(clean);
+                if (!fanHoldAdoptionDone) loadedHalFanHold = heldTargets.length ? { targets: heldTargets, config: deviceHold } : null;
+                adoptDeviceFanHold();
             } catch (error) {
                 editor.value = jsonText;
                 thermalJsonLoadedText = '';
@@ -1007,34 +1027,36 @@ function processThermalJsonBackendOutput(rawLog) {
         const logcatText = logcatMatch ? logcatMatch[1].trim() : '';
         if (fanFloorRestoring && (thermalJsonApplyBuffer.includes('TPTS_THERMAL_FAN_FLOOR_RESTORE_DONE') || thermalJsonApplyBuffer.includes('TPTS_FAN_FLOOR_INACTIVE=1') || errorMatch)) {
             fanFloorRestoring = false;
+            if (!isPipelineRunning) unlockVerifyPreparationControls();
+            const button = document.getElementById('verify-start-button');
+            if (button && !isPipelineRunning) { button.disabled = false; button.innerText = 'Apply & Verify'; }
             const status = document.getElementById('verify-status');
             if (status) status.innerText = errorMatch || (restartConfirmedMatch && restartConfirmedMatch[1] !== '1') ? 'fan restore failed' : 'fan restored';
         }
+        if (fanHoldOp) finishFanHoldOp(thermalJsonApplyBuffer, Boolean(errorMatch), Boolean(restartConfirmedMatch && restartConfirmedMatch[1] === '1'));
         if (pendingFanFloorVerify) {
             const pending = pendingFanFloorVerify;
             pendingFanFloorVerify = null;
             clearTimeout(pending.timer);
             const button = document.getElementById('verify-start-button');
             if (button) button.disabled = false;
-            if (!errorMatch && thermalJsonApplyBuffer.includes('TPTS_FAN_FLOOR_SENSOR_LOADED=1') && thermalJsonApplyBuffer.includes('TPTS_FAN_FLOOR_WATCHDOG=1') && isDeviceConnected && connectedDeviceTarget === pending.target) {
-                setTimeout(() => {
-                    if (isDeviceConnected && connectedDeviceTarget === pending.target && !isPipelineRunning) {
-                        startThermalPipeline({ workloads: pending.workloads, durationSeconds: pending.duration, source: 'verify', fanFloor: { target: pending.target, path: pending.path } });
-                    } else {
-                        sendBackendCommand(['THERMAL_FAN_FLOOR_STOP', pending.target, pending.path]);
-                    }
-                }, 1500);
+            if (pending.cancelled) {
+                revertFanHold('Verify was stopped');
+                if (!fanFloorRestoring) unlockVerifyPreparationControls();
+                if (button) { button.innerText = 'Apply & Verify'; button.disabled = fanFloorRestoring; }
+            } else if (!errorMatch && thermalJsonApplyBuffer.includes('TPTS_FAN_FLOOR_SENSOR_LOADED=1') && thermalJsonApplyBuffer.includes('TPTS_FAN_FLOOR_WATCHDOG=1') && isDeviceConnected && connectedDeviceTarget === pending.target) {
+                scheduleVerifyStart(pending.workloads, pending.duration, pending.target);
             } else {
-                sendBackendCommand(['THERMAL_FAN_FLOOR_STOP', pending.target, pending.path]);
+                revertFanHold('The Thermal HAL did not confirm the fan value, so Verify was not started');
+                if (!fanFloorRestoring) unlockVerifyPreparationControls();
                 const status = document.getElementById('verify-status');
-                if (status) status.innerText = 'fan floor failed';
-                appendConsole('[Verify] Fan floor was not confirmed; the test was not started.');
+                if (status) status.innerText = 'fan setup failed';
+                if (button) { button.innerText = 'Apply & Verify'; button.disabled = fanFloorRestoring; }
             }
         }
         if (thermalJsonApplyBuffer.includes('TPTS_THERMAL_APPLY_DONE')) {
             const floorRestored = thermalJsonApplyBuffer.includes('TPTS_THERMAL_FAN_FLOOR_RESTORE_DONE');
             const restored = thermalJsonApplyBuffer.includes('TPTS_THERMAL_RESTORE_DEFAULT_DONE') || floorRestored;
-            const floorStarted = thermalJsonApplyBuffer.includes('TPTS_FAN_FLOOR_WATCHDOG=1');
             const contentMatched = thermalJsonApplyBuffer.includes('CONTENT_MATCH=1');
             const restartConfirmed = restartConfirmedMatch ? restartConfirmedMatch[1] === '1' : null;
             const statusPrefix = floorRestored ? 'Previous active configuration restored' : restored ? 'Default restored' : 'Applied';
@@ -1043,26 +1065,10 @@ function processThermalJsonBackendOutput(rawLog) {
             appendConsole(`[Thermal JSON] ${statusPrefix}. ${contentMatched ? 'Target content matches source.' : 'Content match was not confirmed.'} ${restartText}${errorMatch ? ` Error: ${errorMatch[1]}` : ''} ${verifyText || 'Mount verification returned no matching line.'}`);
             if (svcText) appendConsole(`[Thermal JSON] vendor.thermal-hal state:\n${svcText}`);
             if (logcatText) appendConsole(`[Thermal JSON] Recent logcat (pixel-thermal):\n${logcatText}`);
-            if (floorStarted && Number.isFinite(pendingThermalFanFloorTimeoutSeconds)) {
-                const timeoutSeconds = pendingThermalFanFloorTimeoutSeconds;
-                clearThermalFanFloorTimer();
-                thermalFanFloorTimer = setTimeout(() => {
-                    thermalFanFloorTimer = null;
-                    const modeEl = document.getElementById('tune-fan-mode');
-                    if (modeEl && fanGovernor() === 'thermal-hal') {
-                        modeEl.value = 'auto';
-                        renderFanControlInputs();
-                        appendConsole('[Thermal HAL] Fan RPM floor timeout reached; refreshing HAL fan state.');
-                        requestFanInventory(getCurrentTarget());
-                    }
-                }, timeoutSeconds * 1000);
-            } else if (floorRestored) {
-                clearThermalFanFloorTimer();
-            }
+            if (pendingThermalJsonSaveText && contentMatched && !restored && !errorMatch) thermalJsonLoadedText = pendingThermalJsonSaveText;
             // Refresh the editor with what is now actually on device so it never shows stale content after a restore.
-            if (restored && contentMatched) loadThermalJsonConfig();
+            if (restored && contentMatched) loadThermalJsonConfig(false);
         } else if (errorMatch) {
-            clearThermalFanFloorTimer();
             setThermalJsonStatus(errorMatch[1], true);
             appendConsole(`[Thermal JSON] ${errorMatch[1]}`);
         } else if (thermalJsonApplyBuffer.includes('TPTS_FAN_FLOOR_INACTIVE=1')) {
@@ -1072,6 +1078,7 @@ function processThermalJsonBackendOutput(rawLog) {
             setThermalJsonStatus('Apply finished without success marker. Check system log.', true);
             appendConsole('[Thermal JSON] Apply finished without success marker.');
         }
+        pendingThermalJsonSaveText = '';
         thermalJsonApplyBuffer = '';
         return true;
     }
@@ -1137,7 +1144,7 @@ function requestTuningDefaults(force = false) {
 }
 
 function clearTuningUserEditedFlags() {
-    ['tune-pl1', 'tune-pl2', 'tune-pl4'].forEach((id) => {
+    ['tune-pl1', 'tune-pl2'].forEach((id) => {
         const el = document.getElementById(id);
         if (el) delete el.dataset.userEdited;
     });
@@ -1155,59 +1162,34 @@ function resetTuningDefaultSyncState() {
     latestMmioLimits.pl1 = latestMmioLimits.pl2 = latestMmioLimits.pl4 = null;
     latestMsrLimits.pl1 = latestMsrLimits.pl2 = latestMsrLimits.pl4 = null;
     appliedPowerLimits = null;
-    ['tune-pl1', 'tune-pl2', 'tune-pl4'].forEach((id) => {
+    ['tune-pl1', 'tune-pl2'].forEach((id) => {
         const el = document.getElementById(id);
         if (el) delete el.dataset.userEdited;
     });
 }
 
-function updateFanModeOptions() {
-    const modeEl = document.getElementById('tune-fan-mode');
-    if (!modeEl) return;
-    const governor = fanGovernor();
-    const autoOption = modeEl.querySelector('option[value="auto"]');
-    const manualOption = modeEl.querySelector('option[value="manual"]');
-    if (governor !== fanModeOptionsGovernor) {
-        fanModeOptionsGovernor = governor;
-        if (autoOption) autoOption.textContent = governor === 'thermal-hal' ? 'Automatic (Thermal HAL)' : 'Automatic (platform; read-only)';
-        if (manualOption) {
-            manualOption.textContent = governor === 'thermal-hal' ? 'RPM Floor (HAL)' : 'RPM Floor (HAL required)';
-            manualOption.title = 'Temporary minimum RPM request through Thermal HAL; HAL can request more cooling.';
-        }
-    }
-    if (manualOption) manualOption.disabled = governor !== 'thermal-hal';
-    if (governor !== 'thermal-hal') modeEl.value = 'auto';
-}
-
 function renderFanControlInputs() {
     const container = document.getElementById('fan-rpm-rows');
     if (!container) return;
-    updateFanModeOptions();
-    const modeEl = document.getElementById('tune-fan-mode');
-    const isManual = modeEl && modeEl.value === 'manual';
     const governor = fanGovernor();
     const hintEl = document.getElementById('fan-count-hint');
-    const durationGroup = document.getElementById('fan-floor-duration-group');
-    if (durationGroup) durationGroup.hidden = true;
 
     if (governor === 'thermal-hal') {
         const previousInputs = new Map([...container.querySelectorAll('input[data-hal-cdev]')].map((input) => [input.dataset.halCdev, input.value]));
         container.innerHTML = '';
-        halFanDevices.forEach((device, index) => {
+        halFanDevices.forEach((device) => {
+            const step = halFanStepPercent(device);
             const group = document.createElement('div');
             group.className = 'form-group';
             const label = document.createElement('label');
-            label.textContent = `${device.name} minimum RPM`;
+            label.textContent = `${device.name} duty (%)`;
             const input = document.createElement('input');
             input.type = 'number';
-            input.min = '1';
-            input.step = '100';
+            input.min = String(step);
+            input.max = '100';
+            input.step = String(step);
             input.dataset.halCdev = device.name;
-            const currentRpm = detectedFanRpms[index];
-            const estimatedRpm = halFanDutyToRpm(device, halFanDutyPercent(device) ?? 50);
-            const fallbackRpm = Number.isFinite(currentRpm) && currentRpm > 0 ? currentRpm : estimatedRpm;
-            input.value = previousInputs.get(device.name) ?? (fallbackRpm > 0 ? String(fallbackRpm) : '3000');
-            input.disabled = !isManual;
+            input.value = previousInputs.get(device.name) ?? String(halFanDutyPercent(device) || 50);
             input.addEventListener('input', updateHalFanInputHints);
             const hint = document.createElement('small');
             hint.className = 'fan-duty-hint';
@@ -1215,26 +1197,22 @@ function renderFanControlInputs() {
             container.appendChild(group);
         });
         updateHalFanInputHints();
-        container.hidden = !isManual;
-        container.style.opacity = '1.0';
-        if (durationGroup) durationGroup.hidden = !isManual;
-        renderFanAutoHint();
+        container.hidden = false;
+        renderFanStatus();
         if (hintEl) {
             const names = halFanDevices.map((device) => device.name).join('/');
-            const bound = halFanBoundSensors === null ? '' : halFanBoundSensors > 0 ? `; ${halFanBoundSensors} HAL sensor binding(s) active` : '; no HAL sensor binds it';
             hintEl.innerText = `Thermal HAL · ${names}`;
-            hintEl.title = `${detectedFanCount || halFanDevices.length} fan(s). Kernel exposes ${names} as a cooling device${bound}. Duty = cur_state × ${halFanStepPercent(halFanDevices[0]) || '?'}%.`;
+            hintEl.title = `The active Thermal HAL JSON drives ${names} (${halFanBoundSensors} sensor binding(s)). Duty = cur_state × ${halFanStepPercent(halFanDevices[0])}%.`;
         }
+        if (verifyPreparationControls) lockVerifyPreparationControls();
         return;
     }
-
-    const count = detectedFanCount > 0 ? detectedFanCount : 1;
 
     const existing = {};
     container.querySelectorAll('input[data-fan-idx]').forEach((el) => { existing[el.dataset.fanIdx] = el.value; });
 
     container.innerHTML = '';
-    for (let index = 0; index < count; index++) {
+    for (let index = 0; index < detectedFanCount; index++) {
         const group = document.createElement('div');
         group.className = 'form-group';
         const label = document.createElement('label');
@@ -1248,38 +1226,219 @@ function renderFanControlInputs() {
         input.value = fanDutyUserEdited.has(index)
             ? (existing[index] ?? 3000)
             : (detectedRpm != null ? detectedRpm : (existing[index] ?? 3000));
-        input.disabled = !isManual;
         input.addEventListener('input', () => fanDutyUserEdited.add(index));
         group.appendChild(label);
         group.appendChild(input);
         container.appendChild(group);
     }
-    container.hidden = !isManual;
-    container.style.opacity = '1.0';
-    renderFanAutoHint();
+    container.hidden = governor === 'none';
+    renderFanStatus();
 
     if (hintEl) {
-        hintEl.innerText = detectedFanCount > 0 ? `EC · ${detectedFanCount} fan${detectedFanCount === 1 ? '' : 's'}` : 'no fan detected';
-        hintEl.title = detectedFanCount > 0 ? 'No TFN* cooling device: the EC owns the fan (ectool).' : '';
+        hintEl.innerText = detectedFanCount > 0 ? `EC (ectool) · ${detectedFanCount} fan${detectedFanCount === 1 ? '' : 's'}` : 'no fan detected';
+        hintEl.title = detectedFanCount > 0 ? 'The active Thermal HAL JSON does not drive a multi-state TFN* cooling device on this device, so the EC owns the fan and TPTS sets it with ectool.' : '';
+    }
+    if (verifyPreparationControls) lockVerifyPreparationControls();
+}
+
+function halFanHoldDuty(target) {
+    const device = halFanDevices.find((item) => item.name === target.name);
+    return device ? Math.round(target.state * 100 / device.max) : null;
+}
+
+function fanHoldText(hold) {
+    if (hold.governor !== 'thermal-hal') return `${hold.targets.map((target) => target.rpm).join(' / ')} RPM`;
+    return hold.targets.map((target) => {
+        const duty = halFanHoldDuty(target);
+        return duty === null ? `${target.name} cur_state ${target.state}` : `${target.name} ${duty}%`;
+    }).join(', ');
+}
+
+function renderFanStatus() {
+    const statusEl = document.getElementById('fan-auto-hint');
+    if (!statusEl) return;
+    const governor = fanGovernor();
+    if (!isPipelineRunning && !verifyPreparationControls) {
+        ['fan-set-button', 'fan-auto-button'].forEach((id) => {
+            const button = document.getElementById(id);
+            if (button) button.disabled = !isDeviceConnected || governor === 'none';
+        });
+    }
+    const liveRpms = detectedFanRpms.slice(0, detectedFanCount).filter((rpm) => Number.isFinite(rpm));
+    const now = liveRpms.length ? `now ${liveRpms.join(' / ')} RPM` : 'no RPM reading';
+    if (!isDeviceConnected) {
+        statusEl.innerText = 'Connect a device to see what controls the fan.';
+    } else if (governor === 'none') {
+        statusEl.innerText = 'No fan was detected on this device.';
+    } else if (fanHoldOp) {
+        statusEl.innerText = fanHoldOp.type === 'release' ? 'Returning the fan to automatic control...'
+            : fanHoldOp.type === 'keep' ? `Keeping ${fanHoldText(fanHoldOp.hold)}...` : `Setting ${fanHoldText(fanHoldOp.hold)}...`;
+    } else if (!fanHold) {
+        const duty = governor === 'thermal-hal' ? `${halFanDevices.map((device) => `${device.name} ${halFanDutyPercent(device) ?? '--'}%`).join(', ')}, ` : '';
+        statusEl.innerText = `Automatic: the ${governor === 'thermal-hal' ? 'Thermal HAL' : 'EC'} controls the fan (${duty}${now}).`;
+    } else if (fanHold.status === 'pending') {
+        const fallback = fanHold.previous ? fanHoldText(fanHold.previous) : 'automatic control';
+        const expiry = fanHold.governor === 'thermal-hal' ? `; otherwise the device returns to ${fallback} after ${FAN_HOLD_UNVERIFIED_SECONDS / 60} min` : '';
+        statusEl.innerText = `Held at ${fanHoldText(fanHold)} (${now}), not verified yet. Run Apply & Verify to keep it${expiry}.`;
+    } else {
+        const until = fanHold.governor === 'thermal-hal' ? 'Back to Automatic or a reboot' : 'Back to Automatic, a reboot, or a suspend/resume';
+        statusEl.innerText = `Held at ${fanHoldText(fanHold)} (${now}), verified. It stays until ${until}.`;
     }
 }
 
-function renderFanAutoHint() {
-    const autoHint = document.getElementById('fan-auto-hint');
-    const floorHint = document.getElementById('fan-floor-hint');
-    if (!autoHint) return;
-    const isManual = document.getElementById('tune-fan-mode')?.value === 'manual';
-    autoHint.hidden = isManual;
-    if (floorHint) floorHint.hidden = !(isManual && fanGovernor() === 'thermal-hal');
-    if (isManual) return;
-    const liveRpms = detectedFanRpms.slice(0, detectedFanCount).filter((rpm) => Number.isFinite(rpm));
-    const rpmText = liveRpms.length ? ` (now ${liveRpms.join(' / ')} RPM)` : '';
-    if (fanGovernor() === 'thermal-hal') {
-        const duty = halFanDevices.map((device) => `${device.name} ${halFanDutyPercent(device) ?? '--'}%`).join(', ');
-        autoHint.innerText = `Thermal HAL controls ${duty}${rpmText}. Adjust its automatic curve in Thermal HAL JSON; ectool RPM is read-only feedback.`;
-        return;
+function fanHoldBusy() {
+    return Boolean(fanHoldOp || pendingFanFloorVerify || fanFloorRestoring || thermalJsonLoading || thermalJsonApplying);
+}
+
+function clearFanHoldExpiry() {
+    if (fanHoldExpiryTimer !== null) clearTimeout(fanHoldExpiryTimer);
+    fanHoldExpiryTimer = null;
+}
+
+// Mirrors the device-side watchdog that undoes an unverified Thermal HAL fan value.
+function startFanHoldExpiry(hold) {
+    clearFanHoldExpiry();
+    fanHoldExpiryTimer = setTimeout(() => {
+        fanHoldExpiryTimer = null;
+        if (fanHold !== hold || hold.status !== 'pending') return;
+        fanHold = hold.previous;
+        appendConsole(`[Fan] ${fanHoldText(hold)} was not verified within ${FAN_HOLD_UNVERIFIED_SECONDS / 60} min; the device returned to the previous setting.`);
+        renderFanStatus();
+        renderRunSettingsSnapshot();
+        requestFanInventory(getCurrentTarget());
+    }, FAN_HOLD_UNVERIFIED_SECONDS * 1000);
+}
+
+function sendEcFanCommands(commands) {
+    const target = getCurrentTarget();
+    const command = `su 0 sh -c '${commands.join('; ')}; echo FAN_SET_DONE'`;
+    sendAdb(isLocalTarget(target) ? ['shell', command] : ['-s', target, 'shell', command]);
+}
+
+function ecFanSetCommands(targets) {
+    return targets.map((target) => `ectool pwmsetfanrpm ${target.rpm} ${target.index}`);
+}
+
+function setFanHold() {
+    if (!isDeviceConnected) return alert('Connect device first!');
+    if (isPipelineRunning) return alert('Stop the running test before changing the fan.');
+    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish.');
+    const governor = fanGovernor();
+    if (governor === 'none') return alert('No fan that TPTS can set was detected on this device.');
+    // Only a verified value is a fallback; an unverified one is replaced.
+    const previous = fanHold?.status === 'kept' ? fanHold : fanHold?.previous || null;
+    if (governor === 'thermal-hal') {
+        const targets = [];
+        for (const device of halFanDevices) {
+            const input = document.querySelector(`#fan-rpm-rows input[data-hal-cdev="${device.name}"]`);
+            const target = halFanTargetFromDuty(device, parseFloat(input?.value));
+            if (!target || target.state < 1) return alert(`Set ${device.name} duty between ${halFanStepPercent(device)} and 100 %.`);
+            targets.push({ name: device.name, state: target.state });
+        }
+        if (!thermalJsonPath || !thermalJsonLoadedText) {
+            sendBackendCommand(['THERMAL_JSON_LOAD', connectedDeviceTarget]);
+            return alert('Reading the Thermal HAL JSON from the device. Press Set Fan again in a few seconds.');
+        }
+        let config = JSON.parse(thermalJsonLoadedText);
+        try { targets.forEach((target) => { config = buildHalFanHoldConfig(config, target.name, target.state); }); }
+        catch (error) { return alert(error.message); }
+        const hold = { governor, targets, status: 'pending', previous, config, target: connectedDeviceTarget, path: thermalJsonPath };
+        clearFanHoldExpiry();
+        fanHoldOp = { type: 'set', hold };
+        sendBackendCommand(['THERMAL_FAN_FLOOR_START', hold.target, hold.path, String(FAN_HOLD_UNVERIFIED_SECONDS)], JSON.stringify(config));
+        appendConsole(`[Fan] Locking ${fanHoldText(hold)} through the Thermal HAL...`);
+    } else {
+        const targets = [];
+        for (const input of document.querySelectorAll('#fan-rpm-rows input[data-fan-idx]')) {
+            if (!/^[1-9]\d*$/.test(input.value.trim())) return alert('Fan RPM must be a positive whole number.');
+            targets.push({ index: Number(input.dataset.fanIdx), rpm: Number(input.value.trim()) });
+        }
+        if (!targets.length) return alert('No fan was detected. Wait for the fan reading to appear.');
+        fanHold = { governor, targets, status: 'pending', previous };
+        sendEcFanCommands(ecFanSetCommands(targets));
+        appendConsole(`[Fan] Set ${fanHoldText(fanHold)} with ectool. The EC no longer adjusts the fan by temperature until Back to Automatic.`);
     }
-    autoHint.innerText = `Platform automatic fan control${rpmText}. RPM feedback is read-only; manual tuning requires a supported Thermal HAL fan.`;
+    renderFanStatus();
+    renderRunSettingsSnapshot();
+}
+
+function releaseFanHold() {
+    if (!isDeviceConnected) return alert('Connect device first!');
+    if (isPipelineRunning) return alert('Stop the running test before changing the fan.');
+    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish.');
+    const governor = fanHold?.governor || fanGovernor();
+    if (governor === 'thermal-hal') {
+        if (!fanHold) return appendConsole('[Fan] The Thermal HAL already controls the fan automatically.');
+        const base = thermalJsonLoadedText ? JSON.parse(thermalJsonLoadedText) : removeTemporaryHalFanFloors(JSON.parse(JSON.stringify(fanHold.config)));
+        clearFanHoldExpiry();
+        fanHoldOp = { type: 'release', hold: fanHold };
+        sendBackendCommand(['THERMAL_JSON_APPLY', fanHold.target, fanHold.path], JSON.stringify(base));
+    } else if (governor === 'ec') {
+        fanHold = null;
+        sendEcFanCommands(['ectool autofanctrl']);
+        appendConsole('[Fan] Returned the fan to EC automatic control (ectool autofanctrl).');
+    }
+    renderFanStatus();
+    renderRunSettingsSnapshot();
+}
+
+function finishFanHoldOp(output, failed, restartConfirmed) {
+    const { type, hold } = fanHoldOp;
+    fanHoldOp = null;
+    if (type === 'set') {
+        if (!failed && output.includes('TPTS_FAN_FLOOR_SENSOR_LOADED=1') && output.includes('TPTS_FAN_FLOOR_WATCHDOG=1')) {
+            fanHold = hold;
+            startFanHoldExpiry(hold);
+            appendConsole(`[Fan] ${fanHoldText(hold)} is locked. Run Apply & Verify to keep it.`);
+        } else {
+            fanHold = hold.previous;
+            sendBackendCommand(['THERMAL_FAN_FLOOR_STOP', hold.target, hold.path]);
+            appendConsole('[Fan] The Thermal HAL did not confirm the fan value; the previous setting was restored.');
+        }
+    } else {
+        const applied = !failed && output.includes('CONTENT_MATCH=1') && restartConfirmed;
+        if (type === 'keep' && applied) {
+            hold.status = 'kept';
+            appendConsole(`[Fan] ${fanHoldText(hold)} is now the kept setting.`);
+        } else {
+            fanHold = null;
+            if (type === 'keep') appendConsole('[Fan] Keeping the verified fan value was not confirmed. Press Back to Automatic to return to a known state.');
+            else appendConsole(applied ? '[Fan] The Thermal HAL controls the fan automatically again.' : '[Fan] Returning to automatic control was not confirmed; check the Thermal HAL JSON status.');
+        }
+    }
+    if (type === 'keep' && !isPipelineRunning && !fanFloorRestoring) unlockVerifyPreparationControls();
+    renderFanStatus();
+    renderRunSettingsSnapshot();
+    requestFanInventory(getCurrentTarget());
+}
+
+// Undo an unverified fan value: back to the last verified one, or to automatic control.
+function revertFanHold(reason) {
+    const hold = fanHold;
+    if (!hold || hold.status !== 'pending') return null;
+    clearFanHoldExpiry();
+    fanHold = hold.previous;
+    if (hold.governor === 'thermal-hal') {
+        fanFloorRestoring = socket.readyState === 1;
+        sendBackendCommand(['THERMAL_FAN_FLOOR_STOP', hold.target, hold.path]);
+    } else {
+        sendEcFanCommands(hold.previous ? ecFanSetCommands(hold.previous.targets) : ['ectool autofanctrl']);
+    }
+    const text = `${reason}: fan returned from ${fanHoldText(hold)} to ${hold.previous ? fanHoldText(hold.previous) : 'automatic control'}.`;
+    appendConsole(`[Fan] ${text}`);
+    renderFanStatus();
+    renderRunSettingsSnapshot();
+    return text;
+}
+
+// A manual JSON save or restore replaces the file that carries the Thermal HAL fan value.
+function dropHalFanHold(action) {
+    if (fanHold?.governor !== 'thermal-hal') return;
+    fanHold = null;
+    clearFanHoldExpiry();
+    appendConsole(`[Fan] ${action} also released the fan value set by TPTS.`);
+    renderFanStatus();
+    renderRunSettingsSnapshot();
 }
 
 function syncFanControlInputs() {
@@ -1288,12 +1447,24 @@ function syncFanControlInputs() {
     renderFanControlInputs();
 }
 
+function adoptDeviceFanHold() {
+    if (fanHoldAdoptionDone || halFanHoldOnDevice === null || !thermalJsonLoadedText || !thermalJsonPath) return;
+    fanHoldAdoptionDone = true;
+    const found = loadedHalFanHold;
+    loadedHalFanHold = null;
+    if (!found || !halFanHoldOnDevice || fanHold || fanHoldOp) return;
+    fanHold = { governor: 'thermal-hal', targets: found.targets, status: 'kept', previous: null, config: found.config, target: connectedDeviceTarget, path: thermalJsonPath };
+    appendConsole(`[Fan] This device already holds ${fanHoldText(fanHold)} from an earlier TPTS session.`);
+    renderFanStatus();
+    renderRunSettingsSnapshot();
+}
+
 // Fan inventory: EC view (ectool) plus the Thermal HAL view (TFN* cooling devices and how many
 // sensors in the active thermal_info_config.json bind them).
 function requestFanInventory(target) {
     const resolved = normalizeTarget(target || (document.getElementById('ip') ? document.getElementById('ip').value : ''));
     if (!resolved) return;
-    const halProbe = 'h=; for d in /dev/thermal/cdev-by-name/TFN*; do [ -e "$d/cur_state" ] && h="${h:+$h,}${d##*/}:$(cat $d/cur_state)/$(cat $d/max_state)"; done; echo "FAN_HAL: ${h:-NA}"; c=$(getprop vendor.thermal.config); [ -z "$c" ] && c=thermal_info_config.json; echo "FAN_HAL_BOUND: $(grep -c "CdevRequest.*TFN" /vendor/etc/$c 2>/dev/null)"; for d in /dev/thermal/cdev-by-name/TFN*; do [ -e "$d/cur_state" ] || continue; r=$(readlink -f $d); for a in /sys/bus/acpi/devices/*/physical_node/thermal_cooling; do [ "$(readlink -f $a 2>/dev/null)" = "$r" ] || continue; t=; for s in ${a%/physical_node/thermal_cooling}/state*; do [ -e "$s" ] && t="${t:+$t,}$(cut -d: -f1,3 $s | tr : =)"; done; echo "FAN_FPS: ${d##*/}=${t:-NA}"; done; done';
+    const halProbe = 'h=; for d in /dev/thermal/cdev-by-name/TFN*; do [ -e "$d/cur_state" ] && h="${h:+$h,}${d##*/}:$(cat $d/cur_state)/$(cat $d/max_state)"; done; echo "FAN_HAL: ${h:-NA}"; c=$(getprop vendor.thermal.config); [ -z "$c" ] && c=thermal_info_config.json; echo "FAN_HAL_BOUND: $(grep -c "CdevRequest.*TFN" /vendor/etc/$c 2>/dev/null)"; echo "FAN_HAL_HOLD: $(grep -c "VIRTUAL-TPTS-FAN-FLOOR-" /vendor/etc/$c 2>/dev/null)"; for d in /dev/thermal/cdev-by-name/TFN*; do [ -e "$d/cur_state" ] || continue; r=$(readlink -f $d); for a in /sys/bus/acpi/devices/*/physical_node/thermal_cooling; do [ "$(readlink -f $a 2>/dev/null)" = "$r" ] || continue; t=; for s in ${a%/physical_node/thermal_cooling}/state*; do [ -e "$s" ] && t="${t:+$t,}$(cut -d: -f1,3 $s | tr : =)"; done; echo "FAN_FPS: ${d##*/}=${t:-NA}"; done; done';
     const cmd = `su 0 sh -c 'echo TPTS_FAN_BEGIN; ectool pwmgetnumfans 2>&1; ectool pwmgetfanrpm 2>&1; ${halProbe}; echo TPTS_FAN_END'`;
     if (isLocalTarget(resolved)) {
         sendAdb(['shell', cmd]);
@@ -1314,18 +1485,13 @@ function requestDeviceProfile(target) {
     }
 }
 
-function toggleFanInput() {
-    renderFanControlInputs();
-}
-
 function connectDevice() {
-    if (pendingFanFloorVerify || fanFloorRestoring) return alert('Wait for the fan floor setup or restoration to finish before changing devices.');
+    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish before changing devices.');
     let ipEl = document.getElementById('ip');
     if (!ipEl) return;
     const ip = normalizeTarget(ipEl.value);
     if (!ip) return alert("Please enter IP or local");
     ipEl.value = ip;
-    clearThermalFanFloorTimer();
     const previousTarget = connectedDeviceTarget;
     resetLiveDeviceState();
 
@@ -1379,6 +1545,11 @@ function beginDeviceConnection(ip, previousTarget = '') {
 }
 
 function resetLiveDeviceState() {
+    if (pendingVerifyNetworkCheck) clearTimeout(pendingVerifyNetworkCheck.timer);
+    pendingVerifyNetworkCheck = null;
+    if (pendingVerifyStart) clearTimeout(pendingVerifyStart.timer);
+    pendingVerifyStart = null;
+    unlockVerifyPreparationControls();
     isDeviceConnected = false;
     thermalJsonPath = '';
     thermalJsonLoadedText = '';
@@ -1405,7 +1576,15 @@ function resetLiveDeviceState() {
     detectedFanDuty = [];
     halFanDevices = [];
     halFanBoundSensors = null;
-    fanModeOptionsGovernor = null;
+    // The device keeps whatever fan value it has; only the dashboard's view of it is reset.
+    fanHold = null;
+    fanHoldOp = null;
+    clearFanHoldExpiry();
+    loadedHalFanHold = null;
+    halFanHoldOnDevice = null;
+    fanHoldAdoptionDone = false;
+    deviceOnline = null;
+    stopAutoTuneSession();
     Object.keys(halFanFpsTable).forEach((key) => delete halFanFpsTable[key]);
     Object.keys(halFanCalibration).forEach((key) => delete halFanCalibration[key]);
     Object.keys(halFanCurHistory).forEach((key) => delete halFanCurHistory[key]);
@@ -1463,7 +1642,7 @@ function resetLiveDeviceState() {
     });
     const tempElement = document.getElementById('v-temp');
     if (tempElement) tempElement.innerText = '-- °C';
-    ['v-pl1', 'v-pl2', 'v-pl4'].forEach((id) => {
+    ['v-pl1', 'v-pl2'].forEach((id) => {
         const element = document.getElementById(id);
         if (element) element.innerText = '-- W';
     });
@@ -1471,7 +1650,7 @@ function resetLiveDeviceState() {
         const element = document.getElementById(id);
         if (element) element.innerText = '0x00000000';
     });
-    ['tune-pl1', 'tune-pl2', 'tune-pl4'].forEach((id) => {
+    ['tune-pl1', 'tune-pl2'].forEach((id) => {
         const element = document.getElementById(id);
         if (element) element.value = '';
     });
@@ -1490,16 +1669,14 @@ function applyPowerLimits() {
     const target = normalizeTarget(document.getElementById('ip') ? document.getElementById('ip').value : '');
     const pl1Input = document.getElementById('tune-pl1');
     const pl2Input = document.getElementById('tune-pl2');
-    const pl4Input = document.getElementById('tune-pl4');
 
-    if (!target || !pl1Input || !pl2Input || !pl4Input) return;
+    if (!target || !pl1Input || !pl2Input) return;
 
     const pl1 = parseFloat(pl1Input.value);
     const pl2 = parseFloat(pl2Input.value);
-    const pl4 = parseFloat(pl4Input.value);
 
-    if ([pl1, pl2, pl4].some((v) => Number.isNaN(v) || v <= 0)) {
-        alert("PL1/PL2/PL4 must be positive numbers.");
+    if ([pl1, pl2].some((v) => Number.isNaN(v) || v <= 0)) {
+        alert("PL1/PL2 must be positive numbers.");
         return;
     }
 
@@ -1510,7 +1687,6 @@ function applyPowerLimits() {
     }
     const pl1Raw = Math.round(pl1 / unit) & 0x7FFF;
     const pl2Raw = Math.round(pl2 / unit) & 0x7FFF;
-    const pl4Raw = Math.round(pl4 / unit) & 0x1FFF;
 
     const v610El = document.getElementById('v610');
     const base610Text = v610El ? v610El.innerText.trim() : currentPowerLimitRegister;
@@ -1525,20 +1701,10 @@ function applyPowerLimits() {
     const msr610Value = (base610 & ~pl1Mask & ~pl2Mask)
         | (BigInt(pl1Raw) & 0x7FFFn)
         | ((BigInt(pl2Raw) & 0x7FFFn) << 32n);
-
-    const base601Text = currentPowerLimit4Register;
-    if (!/^0x[0-9a-fA-F]+$/.test(base601Text)) {
-        alert("Cannot read current MSR 0x601. Open Tuning tab after connection to sync defaults first.");
-        return;
-    }
-
-    const base601 = BigInt(base601Text);
-    const pl4Mask = 0x1FFFn;           // 0x601[12:0]
     const msr610 = msr610Value.toString(16);
-    const msr601 = ((base601 & ~pl4Mask) | (BigInt(pl4Raw) & pl4Mask)).toString(16);
 
-    const mmioWrites = mmioWriteCommands(pl1, pl2, pl4);
-    const cmd = `su 0 sh -c '${[`/data/local/tmp/iotools wrmsr 0 0x610 0x${msr610}`, `/data/local/tmp/iotools wrmsr 0 0x601 0x${msr601}`, mmioWrites, 'echo MSR_610: $(/data/local/tmp/iotools rdmsr 0 0x610)', 'echo MSR_601: $(/data/local/tmp/iotools rdmsr 0 0x601)', MMIO_ECHO_COMMAND].filter(Boolean).join('; ')}'`;
+    const mmioWrites = mmioWriteCommands(pl1, pl2);
+    const cmd = `su 0 sh -c '${[`/data/local/tmp/iotools wrmsr 0 0x610 0x${msr610}`, mmioWrites, 'echo MSR_610: $(/data/local/tmp/iotools rdmsr 0 0x610)', MMIO_ECHO_COMMAND].filter(Boolean).join('; ')}'`;
 
     if (isLocalTarget(target)) {
         sendAdb(['shell', cmd]);
@@ -1550,21 +1716,19 @@ function applyPowerLimits() {
     if (hasMmio) {
         latestMmioLimits.pl1 = pl1;
         if (Number.isFinite(latestMmioLimits.pl2)) latestMmioLimits.pl2 = pl2;
-        if (Number.isFinite(latestMmioLimits.pl4)) latestMmioLimits.pl4 = pl4;
     }
     const consoleBox = document.getElementById('console');
     if (consoleBox) {
-        consoleBox.innerText += `[Tuning] Applied PL limits: PL1=${pl1}W, PL2=${pl2}W, PL4=${pl4}W${hasMmio ? ' (MSR 0x610/0x601 and intel-rapl-mmio:0; the PMC uses the lower of the two)' : ''}\n`;
+        consoleBox.innerText += `[Tuning] Applied PL limits: PL1=${pl1}W, PL2=${pl2}W${hasMmio ? ' (MSR 0x610 and intel-rapl-mmio:0; the PMC uses the lower of the two)' : ''}\n`;
         trimConsoleLog(consoleBox);
         consoleBox.scrollTop = consoleBox.scrollHeight;
     }
 
     latestPl1 = pl1;
     latestPl2 = pl2;
-    appliedPowerLimits = { pl1, pl2, pl4 };
+    appliedPowerLimits = { pl1, pl2 };
     renderPowerLimitHint('v-pl1', 'pl1', pl1);
     renderPowerLimitHint('v-pl2', 'pl2', pl2);
-    renderPowerLimitHint('v-pl4', 'pl4', pl4);
     const pl1LiveEl = document.getElementById('v-pl1-live');
     const pl2LiveEl = document.getElementById('v-pl2-live');
     if (pl1LiveEl) pl1LiveEl.innerText = `${formatPowerWatts(pl1)} W`;
@@ -1574,79 +1738,40 @@ function applyPowerLimits() {
 }
 
 function resetPowerLimitsToSystemDefault() {
-    const { msr610, msr601 } = tuningDefaultRegisters;
-    if (!msr610 || !msr601) {
+    const { msr610 } = tuningDefaultRegisters;
+    if (!msr610) {
         alert('System default power limits are not available yet. Wait for tuning values to sync.');
         return;
     }
     const target = normalizeTarget(document.getElementById('ip') ? document.getElementById('ip').value : '');
     if (!target) return;
-    const mmioRestore = [['constraint_0', tuningDefaultMmio.pl1], ['constraint_1', tuningDefaultMmio.pl2], ['constraint_2', tuningDefaultMmio.pl4]]
+    const mmioRestore = [['constraint_0', tuningDefaultMmio.pl1], ['constraint_1', tuningDefaultMmio.pl2]]
         .filter(([, uw]) => /^\d+$/.test(uw || ''))
         .map(([constraint, uw]) => `[ -e ${MMIO_RAPL_DIR}/${constraint}_power_limit_uw ] && echo ${uw} > ${MMIO_RAPL_DIR}/${constraint}_power_limit_uw`)
         .join('; ');
-    const command = `su 0 sh -c '${[`/data/local/tmp/iotools wrmsr 0 0x610 ${msr610}`, `/data/local/tmp/iotools wrmsr 0 0x601 ${msr601}`, mmioRestore, 'echo MSR_610: $(/data/local/tmp/iotools rdmsr 0 0x610)', 'echo MSR_601: $(/data/local/tmp/iotools rdmsr 0 0x601)', MMIO_ECHO_COMMAND].filter(Boolean).join('; ')}'`;
+    const command = `su 0 sh -c '${[`/data/local/tmp/iotools wrmsr 0 0x610 ${msr610}`, mmioRestore, 'echo MSR_610: $(/data/local/tmp/iotools rdmsr 0 0x610)', MMIO_ECHO_COMMAND].filter(Boolean).join('; ')}'`;
     if (isLocalTarget(target)) {
         sendAdb(['shell', command]);
     } else {
         sendAdb(['-s', target, 'shell', command]);
     }
-    ['pl1', 'pl2', 'pl4'].forEach((key) => {
+    ['pl1', 'pl2'].forEach((key) => {
         if (/^\d+$/.test(tuningDefaultMmio[key] || '') && Number.isFinite(latestMmioLimits[key])) latestMmioLimits[key] = parseInt(tuningDefaultMmio[key], 10) / 1e6;
     });
     currentPowerLimitRegister = msr610;
-    currentPowerLimit4Register = msr601;
     appliedPowerLimits = null;
     // "Reset" must overwrite the editable inputs even if the user had previously typed custom values.
-    ['tune-pl1', 'tune-pl2', 'tune-pl4'].forEach((id) => {
+    ['tune-pl1', 'tune-pl2'].forEach((id) => {
         const el = document.getElementById(id);
         if (el) delete el.dataset.userEdited;
     });
     const pl1Input = document.getElementById('tune-pl1');
     const pl2Input = document.getElementById('tune-pl2');
-    const pl4Input = document.getElementById('tune-pl4');
     if (pl1Input && tuningDefaults.pl1 !== null) pl1Input.value = formatPowerWatts(tuningDefaults.pl1);
     if (pl2Input && tuningDefaults.pl2 !== null) pl2Input.value = formatPowerWatts(tuningDefaults.pl2);
-    if (pl4Input && tuningDefaults.pl4 !== null) pl4Input.value = formatPowerWatts(tuningDefaults.pl4);
     const consoleBox = document.getElementById('console');
-    if (consoleBox) appendConsole('[Tuning] Restored original PL1/PL2/PL4 register defaults.');
+    if (consoleBox) appendConsole('[Tuning] Restored original PL1/PL2 register defaults.');
     requestTuningDefaults(true);
-}
-
-function prepareHalFanFloor() {
-    if (!isDeviceConnected) return alert("Connect device first!");
-        const editor = document.getElementById('thermal-json-editor');
-        if (!thermalJsonPath || !editor?.value.trim()) return alert('Load the active Thermal HAL JSON before applying a temporary fan RPM floor.');
-        let config;
-        try { config = parseThermalJsonText(editor.value).value; }
-        catch (error) { return alert(`Thermal HAL JSON is invalid: ${error.message}`); }
-        if (!thermalJsonLoadedText || JSON.stringify(config) !== thermalJsonLoadedText) return alert('Save or reload the Thermal HAL JSON before using the RPM floor in Verify.');
-        const targets = [];
-        for (const device of halFanDevices) {
-            const input = document.querySelector(`#fan-rpm-rows input[data-hal-cdev="${device.name}"]`);
-            const rpm = Number(input?.value);
-            if (!Number.isFinite(rpm) || rpm < 1) return alert(`Set a positive minimum RPM for ${device.name}.`);
-            const targetFan = halFanTargetFromRpm(device, rpm);
-            if (targetFan.capped && !confirm(`${device.name} can reach approximately ${targetFan.maxRpm} RPM. Apply the maximum available HAL state instead?`)) return;
-            targets.push({ device, rpm, targetFan });
-        }
-        if (!targets.length) return alert('No Thermal HAL fan cooling device is available.');
-        try {
-            targets.forEach(({ device, targetFan }) => {
-                config = buildHalFanFloorConfig(config, device.name, targetFan.state);
-            });
-        } catch (error) { return alert(error.message); }
-        return config;
-}
-
-function applyFanSettings() {
-    if (!isDeviceConnected) return alert('Connect device first!');
-    if (fanGovernor() === 'thermal-hal' && document.getElementById('tune-fan-mode')?.value === 'manual') {
-        if (!prepareHalFanFloor()) return;
-        appendConsole('[Fan] RPM floor prepared for Apply & Verify; no device settings changed.');
-    } else {
-        appendConsole('[Fan] Automatic fan control selected.');
-    }
 }
 
 function renderPipelineCountdown() {
@@ -1667,30 +1792,20 @@ function renderPipelineCountdown() {
 let verifyRun = null;
 
 function describeFanSetting() {
-    const mode = document.getElementById('tune-fan-mode')?.value || 'auto';
     const governor = fanGovernor();
-    if (mode !== 'manual') return { mode: 'auto', governor, text: governor === 'thermal-hal' ? 'Automatic (Thermal HAL)' : governor === 'ec' ? 'Automatic (EC)' : 'Automatic' };
-    if (governor === 'thermal-hal') {
-        const targets = halFanDevices.map((device) => {
-            const input = document.querySelector(`#fan-rpm-rows input[data-hal-cdev="${device.name}"]`);
-            const rpm = parseFloat(input?.value);
-            const target = Number.isFinite(rpm) ? halFanTargetFromRpm(device, rpm) : null;
-            return { name: device.name, rpm: Number.isFinite(rpm) ? rpm : null, state: target?.state ?? null, duty: target?.duty ?? null, max: device.max };
-        });
-        const targetText = targets.map((t) => `${t.name} ${t.rpm ?? '--'} RPM (\u2248 ${t.duty ?? '--'}% duty)`).join(', ');
-        const text = governor === 'thermal-hal' ? `RPM floor ${targetText}` : `Manual ${targetText}`;
-        return { mode: 'manual', governor, targets, text };
-    }
-    const rpms = [...document.querySelectorAll('#fan-rpm-rows input[data-fan-idx]')].map((input) => parseFloat(input.value)).filter(Number.isFinite);
-    return { mode: 'manual', governor, targets: rpms.map((rpm, index) => ({ name: `F${index + 1}`, rpm })), text: `Manual ${rpms.join(' / ')} RPM (EC)` };
+    if (!fanHold) return { mode: 'auto', governor, text: governor === 'thermal-hal' ? 'Automatic (Thermal HAL)' : governor === 'ec' ? 'Automatic (EC)' : 'Automatic' };
+    const targets = fanHold.targets.map((target) => fanHold.governor === 'thermal-hal'
+        ? { ...target, duty: halFanHoldDuty(target), max: halFanDevices.find((device) => device.name === target.name)?.max ?? null }
+        : { ...target });
+    return { mode: 'hold', governor: fanHold.governor, status: fanHold.status, targets, text: `Held at ${fanHoldText(fanHold)}${fanHold.status === 'pending' ? ' (not verified)' : ''}` };
 }
 
 function renderRunSettingsSnapshot() {
     const el = document.getElementById('run-settings-snapshot');
     if (!el) return;
-    const pl = ['tune-pl1', 'tune-pl2', 'tune-pl4'].map((id) => document.getElementById(id)?.value || '--');
+    const pl = ['tune-pl1', 'tune-pl2'].map((id) => document.getElementById(id)?.value || '--');
     const effective = Number.isFinite(latestPl1) ? ` (effective PL1 now ${formatPowerWatts(latestPl1)} W)` : '';
-    el.innerText = `Testing with: PL1 ${pl[0]} / PL2 ${pl[1]} / PL4 ${pl[2]} W${effective} \u00b7 Fan: ${describeFanSetting().text}`;
+    el.innerText = `Testing with: PL1 ${pl[0]} / PL2 ${pl[1]} W${effective} \u00b7 Fan: ${describeFanSetting().text}`;
 }
 
 function beginVerifyRun(workloads, durationSeconds, source) {
@@ -1702,9 +1817,8 @@ function beginVerifyRun(workloads, durationSeconds, source) {
         applied: {
             pl1: Number(document.getElementById('tune-pl1')?.value),
             pl2: Number(document.getElementById('tune-pl2')?.value),
-            pl4: Number(document.getElementById('tune-pl4')?.value),
             mmioPl1: latestMmioLimits.pl1,
-            fan: source === 'verify' ? describeFanSetting() : { mode: 'auto', governor: fanGovernor(), text: 'Automatic (platform)' }
+            fan: describeFanSetting()
         },
         samples: []
     };
@@ -1733,13 +1847,25 @@ function finishVerifyRun(aborted = false) {
     if (!verifyRun) return;
     const run = verifyRun;
     verifyRun = null;
-    if (run.fanFloor) {
-        fanFloorRestoring = socket.readyState === 1;
-        sendBackendCommand(['THERMAL_FAN_FLOOR_STOP', run.fanFloor.target, run.fanFloor.path]);
-        appendConsole('[Verify] Restoring the previous Thermal HAL fan configuration.');
-    }
     const verifyEl = document.getElementById('verify-status');
     const report = buildVerifyReport(run, aborted);
+    // Verify decides the fate of an unverified fan value: a pass keeps it, anything else goes back.
+    if (run.source === 'verify' && fanHold?.status === 'pending') {
+        const hold = fanHold;
+        if (!aborted && report.fanHoldPass) {
+            clearFanHoldExpiry();
+            if (hold.governor === 'thermal-hal') {
+                fanHoldOp = { type: 'keep', hold };
+                sendBackendCommand(['THERMAL_JSON_APPLY', hold.target, hold.path], JSON.stringify(hold.config));
+            } else {
+                hold.status = 'kept';
+            }
+            report.lines.push({ text: `Fan ${fanHoldText(hold)} passed and is kept as the new setting.`, cls: 'tune-ok' });
+            renderFanStatus();
+        } else {
+            report.lines.push({ text: revertFanHold(aborted ? 'Verify was stopped' : `Verify did not pass (${report.fanHoldReason || 'no usable data'})`), cls: 'tune-warn' });
+        }
+    }
     if (verifyEl) verifyEl.innerText = fanFloorRestoring ? 'restoring fan...' : aborted ? 'stopped' : report.verdict;
     renderVerifyResult(run, report, aborted);
     appendConsole(`[Verify] ${aborted ? 'Stopped. ' : ''}${report.lines.map((item) => item.text).join(' | ')}`);
@@ -1798,25 +1924,34 @@ function buildVerifyReport(run, aborted) {
     const firstThermal = samples.find((sample) => sample.tcc || sample.prochot || sample.reasonsSeen.includes('THERMAL') || sample.reasonsSeen.includes('PROCHOT'));
     push(`Temperature peak ${fmt(peakTemp, 1, ' \u00b0C')}${thermalSeen ? ` \u00b7 THERMAL/PROCHOT in ${thermalSeen} samples (first at t+${firstThermal.t}s)` : ' \u00b7 no thermal throttling'}`, thermalSeen ? 'tune-warn' : 'tune-ok');
 
-    // Fan: manual targets should hold; automatic shows what the governor did.
+    // Fan: a held value should stay put; automatic shows what the governor did.
     const fan = run.applied.fan;
     const rpmSeries = plateau.map((sample) => sample.fanRpm[0]).filter(Number.isFinite);
     const rpmRange = rpmSeries.length ? `${Math.min(...rpmSeries)}\u2013${Math.max(...rpmSeries)} RPM` : 'no RPM data';
     const dutySeries = plateau.map((sample) => sample.fanHal[0]?.duty).filter(Number.isFinite);
-    const dutyRange = dutySeries.length ? ` \u00b7 ${fan.governor === 'thermal-hal' ? halFanDevices[0]?.name || 'TFN' : ''} duty ${Math.min(...dutySeries)}\u2013${Math.max(...dutySeries)}%` : '';
-    if (fan.mode === 'manual' && fan.targets?.length) {
+    const dutyRange = dutySeries.length ? ` \u00b7 ${halFanDevices[0]?.name || 'TFN'} duty ${Math.min(...dutySeries)}\u2013${Math.max(...dutySeries)}%` : '';
+    let fanHeld = null;
+    if (fan.mode === 'hold' && fan.targets?.length) {
         const target = fan.targets[0];
-        const avgRpm = average(rpmSeries);
-        const deviation = Number.isFinite(avgRpm) && target.rpm ? Math.abs(avgRpm - target.rpm) / target.rpm : null;
-        const halFloor = fan.governor === 'thermal-hal';
-        const higherHalRequests = halFloor && Number.isFinite(target.state)
-            ? run.samples.filter((sample) => sample.fanHal[0] && sample.fanHal[0].cur > target.state).length : 0;
-        const metTarget = deviation !== null && (halFloor ? avgRpm >= target.rpm * 0.88 : deviation <= 0.12);
-        push(`Fan ${halFloor ? 'minimum' : 'manual'} ${target.rpm} RPM${halFloor ? ` (\u2248 ${target.duty}% duty floor)` : ''} \u2192 observed ${rpmRange} (avg ${fmt(avgRpm, 0)})${dutyRange}${higherHalRequests ? ` \u00b7 HAL requested higher cooling in ${higherHalRequests} samples (preserved)` : ''} ${metTarget ? (halFloor ? 'floor met \u2713' : '\u2713') : (halFloor ? '(floor not met)' : '(deviates >12%)')}`, metTarget ? 'tune-ok' : 'tune-warn');
+        if (fan.governor === 'thermal-hal') {
+            const states = plateau.map((sample) => sample.fanHal.find((item) => item.name === target.name)?.cur).filter(Number.isFinite);
+            const heldSamples = states.filter((state) => state === target.state).length;
+            fanHeld = states.length > 0 && heldSamples >= states.length * 0.9 && rpmSeries.some((rpm) => rpm > 0);
+            push(`Fan ${target.name} locked at ${target.duty ?? '--'}% (cur_state ${target.state}) \u2192 observed ${rpmRange}${dutyRange} \u00b7 ${fanHeld ? 'held \u2713' : `held in ${heldSamples}/${states.length} samples`}`, fanHeld ? 'tune-ok' : 'tune-warn');
+        } else {
+            const avgRpm = average(rpmSeries);
+            fanHeld = Number.isFinite(avgRpm) && target.rpm > 0 && Math.abs(avgRpm - target.rpm) / target.rpm <= 0.12;
+            push(`Fan set to ${target.rpm} RPM (EC) \u2192 observed ${rpmRange} (avg ${fmt(avgRpm, 0)}) \u00b7 ${fanHeld ? 'held \u2713' : 'deviates more than 12%'}`, fanHeld ? 'tune-ok' : 'tune-warn');
+        }
     } else {
         push(`Fan ${fan.text} \u2192 observed ${rpmRange}${dutyRange}`, 'tune-muted');
     }
-    return { lines, verdict: aborted ? 'stopped (partial data)' : verdict, metrics: { plateauPower, peakPower, peakTemp, pl1Seen, pl2Seen, thermalSeen, effectiveMin, firstDropAt: firstDrop?.t ?? null } };
+    // An unverified fan value passes when it held and thermal throttling did not continue into the last third of the run.
+    // Throttling during the initial PL2 burst alone happens with any fan setting, so it does not count.
+    const plateauThermal = plateau.filter((sample) => sample.tcc || sample.prochot || sample.reasonsSeen.includes('THERMAL') || sample.reasonsSeen.includes('PROCHOT')).length;
+    const fanHoldPass = fanHeld === null ? null : fanHeld && plateauThermal === 0;
+    const fanHoldReason = fanHeld === null || fanHoldPass ? '' : !fanHeld ? 'the fan did not stay at the set value' : `thermal throttling continued in the last third of the run (${plateauThermal}/${plateau.length} samples)`;
+    return { lines, verdict: aborted ? 'stopped (partial data)' : verdict, fanHoldPass, fanHoldReason, metrics: { plateauPower, peakPower, peakTemp, pl1Seen, pl2Seen, thermalSeen, plateauThermal, effectiveMin, firstDropAt: firstDrop?.t ?? null } };
 }
 
 function renderVerifyResult(run, report, aborted) {
@@ -1827,12 +1962,13 @@ function renderVerifyResult(run, report, aborted) {
     const downloadEl = document.getElementById('auto-tune-download');
     if (!resultEl || !summaryEl || !stateEl) return;
     const startedText = new Date(run.startedAt).toLocaleString('en-US', { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-    const html = [`<span class="tune-muted">${escapeHtml(`${run.source === 'verify' ? 'Verify' : 'Stress test'} \u00b7 ${startedText} \u00b7 applied PL1 ${run.applied.pl1} / PL2 ${run.applied.pl2} / PL4 ${run.applied.pl4} W \u00b7 Fan: ${run.applied.fan.text}`)}</span>`];
+    const html = [`<span class="tune-muted">${escapeHtml(`${run.source === 'verify' ? 'Verify' : 'Stress test'} \u00b7 ${startedText} \u00b7 applied PL1 ${run.applied.pl1} / PL2 ${run.applied.pl2} W \u00b7 Fan: ${run.applied.fan.text}`)}</span>`];
     report.lines.forEach((item) => html.push(item.cls ? `<span class="${item.cls}">${escapeHtml(item.text)}</span>` : escapeHtml(item.text)));
     if (titleEl) titleEl.innerText = run.source === 'verify' ? '\u2714 Verify Result' : '\u2699 Run Result';
     stateEl.innerText = aborted ? 'Stopped' : report.verdict;
     summaryEl.innerHTML = html.join('\n');
     resultEl.hidden = false;
+    setAutoTuneActionsVisible(false);
     if (downloadEl) { downloadEl.innerText = 'Download Result JSON'; downloadEl.title = ''; }
     autoTuneResult = {
         schemaVersion: 1,
@@ -1851,10 +1987,172 @@ function renderVerifyResult(run, report, aborted) {
     if (run.source === 'verify') resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+function getVerifyWorkloads() {
+    return deviceOnline ? ['stressapptest', 'aquarium'] : ['stressapptest'];
+}
+
+function renderVerifyWorkloadOptions() {
+    const hint = document.getElementById('verify-network-hint');
+    if (!hint) return;
+    if (deviceOnline === true) hint.innerText = 'Last check: online. Verify checks again before each run and uses WebGL Aquarium + stressapptest.';
+    else if (deviceOnline === false) hint.innerText = 'Last check: offline. Verify checks again before each run and uses stressapptest only.';
+    else hint.innerText = 'Verify checks network access each time. Online: WebGL Aquarium + stressapptest. Offline: stressapptest.';
+}
+
+function requestNetworkStatus(target, requestId = '') {
+    const resolved = normalizeTarget(target);
+    if (!resolved) return;
+    const marker = requestId ? `TPTS_VERIFY_NET_${requestId}` : 'TPTS_NET';
+    const command = `sh -c 'ping -c 1 -W 3 webglsamples.org >/dev/null 2>&1 && echo ${marker}: 1 || echo ${marker}: 0'`;
+    sendAdb(isLocalTarget(resolved) ? ['shell', command] : ['-s', resolved, 'shell', command]);
+}
+
+function finishVerifyNetworkCheck(online) {
+    const pending = pendingVerifyNetworkCheck;
+    if (!pending) return;
+    pendingVerifyNetworkCheck = null;
+    clearTimeout(pending.timer);
+    const button = document.getElementById('verify-start-button');
+    if (button) button.disabled = false;
+    if (!isDeviceConnected || connectedDeviceTarget !== pending.target) {
+        unlockVerifyPreparationControls();
+        if (button) button.innerText = 'Apply & Verify';
+        if (document.getElementById('verify-status')) document.getElementById('verify-status').innerText = 'device changed';
+        return;
+    }
+    deviceOnline = online;
+    renderVerifyWorkloadOptions();
+    const workloads = getVerifyWorkloads();
+    appendConsole(`[Verify] Network ${online ? 'available' : 'unavailable'}; selected ${online ? 'WebGL Aquarium + stressapptest' : 'offline stressapptest'}.`);
+    continueApplyAndVerify(pending.duration, workloads);
+}
+
+function processVerifyNetworkOutput(rawLog) {
+    const match = rawLog.match(/TPTS_VERIFY_NET_(\d+):\s*([01])/);
+    if (match && pendingVerifyNetworkCheck?.requestId === match[1]) finishVerifyNetworkCheck(match[2] === '1');
+}
+
+function lockVerifyPreparationControls() {
+    if (!verifyPreparationControls) verifyPreparationControls = [];
+    const saved = new Set(verifyPreparationControls.map(({ element }) => element));
+    document.querySelectorAll('button, input, select').forEach((element) => {
+        if (!saved.has(element)) verifyPreparationControls.push({ element, disabled: element.disabled, opacity: element.style.opacity, cursor: element.style.cursor });
+    });
+    verifyPreparationControls.forEach(({ element }) => {
+        element.disabled = true;
+        element.style.opacity = '0.4';
+        element.style.cursor = 'not-allowed';
+    });
+    const button = document.getElementById('verify-start-button');
+    if (button && !pendingFanFloorVerify?.cancelled && !fanFloorRestoring && !fanHoldOp) {
+        button.disabled = false; button.style.opacity = '1'; button.style.cursor = 'pointer';
+    }
+}
+
+function unlockVerifyPreparationControls() {
+    if (!verifyPreparationControls) return;
+    verifyPreparationControls.forEach(({ element, disabled, opacity, cursor }) => {
+        element.disabled = disabled;
+        element.style.opacity = opacity;
+        element.style.cursor = cursor;
+    });
+    verifyPreparationControls = null;
+}
+
+function scheduleVerifyStart(workloads, duration, target) {
+    const pending = { timer: null };
+    pendingVerifyStart = pending;
+    pending.timer = setTimeout(() => {
+        if (pendingVerifyStart !== pending) return;
+        pendingVerifyStart = null;
+        if (isDeviceConnected && connectedDeviceTarget === target && !isPipelineRunning) {
+            startThermalPipeline({ workloads, durationSeconds: duration, source: 'verify' });
+        } else {
+            const button = document.getElementById('verify-start-button');
+            if (button) button.innerText = 'Apply & Verify';
+            revertFanHold('Verify could not start');
+            if (!fanFloorRestoring) unlockVerifyPreparationControls();
+        }
+    }, 1500);
+}
+
+function continueApplyAndVerify(duration, workloads) {
+    const fishCount = document.getElementById('aquarium-fish-count')?.value || '30000';
+    if (workloads.includes('aquarium') && (!/^\d+$/.test(fishCount) || Number(fishCount) < 1)) {
+        unlockVerifyPreparationControls();
+        const button = document.getElementById('verify-start-button');
+        if (button) button.innerText = 'Apply & Verify';
+        return alert('Fish count must be a positive integer.');
+    }
+    const hold = fanHold?.status === 'pending' ? fanHold : null;
+    if (hold?.governor === 'thermal-hal' && socket.readyState !== 1) {
+        unlockVerifyPreparationControls();
+        const button = document.getElementById('verify-start-button');
+        if (button) button.innerText = 'Apply & Verify';
+        return alert('Backend connection is unavailable.');
+    }
+    if (applyPowerLimits() !== true) {
+        unlockVerifyPreparationControls();
+        const button = document.getElementById('verify-start-button');
+        if (button) button.innerText = 'Apply & Verify';
+        return;
+    }
+    const verifyEl = document.getElementById('verify-status');
+    if (verifyEl) verifyEl.innerText = 'applying...';
+    clearFanHoldExpiry();
+    if (hold?.governor === 'thermal-hal') {
+        const { target, path } = hold;
+        const button = document.getElementById('verify-start-button');
+        if (button) { button.disabled = false; button.innerText = 'Stop Verify'; }
+        const pending = { target, path, duration, workloads, cancelled: false, timer: null };
+        pendingFanFloorVerify = pending;
+        pending.timer = setTimeout(() => {
+            if (pendingFanFloorVerify !== pending) return;
+            pendingFanFloorVerify = null;
+            if (button) { button.disabled = false; button.innerText = 'Apply & Verify'; }
+            if (verifyEl) verifyEl.innerText = 'fan setup timed out';
+            revertFanHold('The Thermal HAL did not confirm the fan value in time, so Verify was not started');
+            if (!fanFloorRestoring) unlockVerifyPreparationControls();
+        }, 45000);
+        sendBackendCommand(['THERMAL_FAN_FLOOR_START', target, path, String(duration + 120)], JSON.stringify(hold.config));
+        return;
+    }
+    scheduleVerifyStart(workloads, duration, connectedDeviceTarget);
+}
+
 function applyAndVerify() {
     if (!isDeviceConnected) return alert('Connect device first!');
-    if (pendingFanFloorVerify) return;
-    if (fanFloorRestoring) return alert('Wait for the previous fan configuration to be restored.');
+    if (pendingVerifyNetworkCheck) {
+        clearTimeout(pendingVerifyNetworkCheck.timer);
+        pendingVerifyNetworkCheck = null;
+        const button = document.getElementById('verify-start-button');
+        if (button) button.innerText = 'Apply & Verify';
+        const status = document.getElementById('verify-status');
+        if (status) status.innerText = 'stopped';
+        revertFanHold('Verify was stopped');
+        if (!fanFloorRestoring) unlockVerifyPreparationControls();
+        return;
+    }
+    if (pendingFanFloorVerify) {
+        pendingFanFloorVerify.cancelled = true;
+        const button = document.getElementById('verify-start-button');
+        if (button) { button.disabled = true; button.innerText = 'Stopping...'; }
+        const status = document.getElementById('verify-status');
+        if (status) status.innerText = 'restoring fan...';
+        return;
+    }
+    if (pendingVerifyStart) {
+        clearTimeout(pendingVerifyStart.timer);
+        pendingVerifyStart = null;
+        const button = document.getElementById('verify-start-button');
+        if (button) button.innerText = 'Apply & Verify';
+        const status = document.getElementById('verify-status');
+        if (status) status.innerText = 'stopped';
+        revertFanHold('Verify was stopped');
+        if (!fanFloorRestoring) unlockVerifyPreparationControls();
+        return;
+    }
+    if (fanFloorRestoring || fanHoldOp) return alert('Wait for the fan operation in progress to finish.');
     if (isPipelineRunning) {
         if (verifyRun?.source === 'verify') return startThermalPipeline();
         return alert('A test is already running. Stop it on the Stress page first.');
@@ -1866,37 +2164,16 @@ function applyAndVerify() {
     }
     const duration = Number(document.getElementById('verify-duration')?.value);
     if (!Number.isInteger(duration) || duration < 30 || duration > 3600) return alert('Verify duration must be between 30 and 3600 seconds.');
-    const selected = getSelectedWorkloads().filter((workload) => workload !== 'geekbench');
-    const workloads = selected.length ? selected : ['stressapptest'];
-    const fishCount = document.getElementById('aquarium-fish-count')?.value || '30000';
-    if (workloads.includes('aquarium') && (!/^\d+$/.test(fishCount) || Number(fishCount) < 1)) return alert('Fish count must be a positive integer.');
-    const useFanFloor = fanGovernor() === 'thermal-hal' && document.getElementById('tune-fan-mode')?.value === 'manual';
-    const fanConfig = useFanFloor ? prepareHalFanFloor() : null;
-    if (useFanFloor && !fanConfig) return;
-    if (applyPowerLimits() !== true) return;
     const verifyEl = document.getElementById('verify-status');
-    if (verifyEl) verifyEl.innerText = 'applying...';
-    if (useFanFloor) {
-        if (socket.readyState !== 1) return alert('Backend connection is unavailable.');
-        const target = connectedDeviceTarget;
-        const path = thermalJsonPath;
-        const button = document.getElementById('verify-start-button');
-        if (button) button.disabled = true;
-        const pending = { target, path, duration, workloads, timer: null };
-        pendingFanFloorVerify = pending;
-        pending.timer = setTimeout(() => {
-            if (pendingFanFloorVerify !== pending) return;
-            pendingFanFloorVerify = null;
-            if (button) button.disabled = false;
-            if (verifyEl) verifyEl.innerText = 'fan floor timed out';
-            sendBackendCommand(['THERMAL_FAN_FLOOR_STOP', target, path]);
-            appendConsole('[Verify] Fan floor confirmation timed out; test not started.');
-        }, 45000);
-        sendBackendCommand(['THERMAL_FAN_FLOOR_START', target, path, String(duration + 120)], JSON.stringify(fanConfig));
-        return;
-    }
-    // Let the MSR/MMIO writes land and echo back before the workload starts.
-    setTimeout(() => startThermalPipeline({ workloads, durationSeconds: duration, source: 'verify' }), 1500);
+    const target = connectedDeviceTarget;
+    const button = document.getElementById('verify-start-button');
+    lockVerifyPreparationControls();
+    if (button) { button.disabled = false; button.innerText = 'Stop Verify'; }
+    if (verifyEl) verifyEl.innerText = 'checking network...';
+    const pending = { target, duration, requestId: `${Date.now()}${Math.floor(Math.random() * 1000000)}`, timer: null };
+    pendingVerifyNetworkCheck = pending;
+    pending.timer = setTimeout(() => { if (pendingVerifyNetworkCheck === pending) finishVerifyNetworkCheck(false); }, 10000);
+    requestNetworkStatus(target, pending.requestId);
 }
 
 function startPipelineCountdown(seconds, label = 'Countdown') {
@@ -1941,7 +2218,7 @@ function stopPipelineCountdown() {
     renderPipelineCountdown();
 }
 
-function lockGlobalUiForPipeline() {
+function lockGlobalUiForPipeline(verifyOnly = false) {
     isPipelineRunning = true;
     pipelineAwaitingStart = true;
     document.querySelectorAll('button').forEach(btn => {
@@ -1950,14 +2227,23 @@ function lockGlobalUiForPipeline() {
     document.querySelectorAll('input, select').forEach(el => { el.disabled = true; el.style.opacity = "0.4"; });
 
     const runBtn = document.querySelector('button[onclick="startThermalPipeline()"]');
-    if (runBtn) {
+    if (runBtn && !verifyOnly && !autoTuneSession) {
         runBtn.disabled = false; runBtn.style.opacity = "1.0"; runBtn.style.cursor = "pointer";
         runBtn.innerText = isGeekbenchMode() ? "Stop Geekbench" : "Stop Stress Test";
         runBtn.style.background = "#ff4444"; runBtn.style.color = "#ffffff";
     }
+    const autoTuneBtn = document.getElementById('auto-tune-start-button');
+    if (autoTuneBtn && autoTuneSession && !verifyOnly) {
+        autoTuneBtn.disabled = false;
+        autoTuneBtn.style.opacity = "1.0";
+        autoTuneBtn.style.cursor = "pointer";
+        autoTuneBtn.innerText = "Stop Auto Tune";
+        autoTuneBtn.style.background = "#ff4444";
+        autoTuneBtn.style.color = "#ffffff";
+    }
 
     const copyLogBtn = document.querySelector('button[onclick="copyLog(this)"]');
-    if (copyLogBtn) {
+    if (copyLogBtn && !verifyOnly) {
         copyLogBtn.disabled = false;
         copyLogBtn.style.opacity = "1.0";
         copyLogBtn.style.cursor = "pointer";
@@ -2009,14 +2295,24 @@ function restoreAllUiToIdle(resumeMonitoring = true) {
     const verifyButton = document.getElementById('verify-start-button');
     if (verifyButton) verifyButton.innerText = 'Apply & Verify';
 
-    document.querySelectorAll('button, input, select').forEach(el => {
-        el.disabled = false; el.style.opacity = "1.0"; el.style.cursor = "pointer";
-    });
+    if (!verifyPreparationControls) {
+        document.querySelectorAll('button, input, select').forEach(el => {
+            el.disabled = false; el.style.opacity = "1.0"; el.style.cursor = "pointer";
+        });
+    } else if (!fanFloorRestoring && !fanHoldOp) {
+        unlockVerifyPreparationControls();
+    }
 
     const runBtn = document.querySelector('button[onclick="startThermalPipeline()"]');
     if (runBtn) {
         runBtn.innerText = isGeekbenchMode() ? "Start Geekbench" : "Start Stress Test";
         runBtn.style.background = ""; runBtn.style.color = "";
+    }
+    const autoTuneBtn = document.getElementById('auto-tune-start-button');
+    if (autoTuneBtn) {
+        autoTuneBtn.innerText = 'Start Auto Tune';
+        autoTuneBtn.style.background = '';
+        autoTuneBtn.style.color = '';
     }
 
     const monitorBtn = document.querySelector('.btn-secondary');
@@ -2035,7 +2331,7 @@ function restoreAllUiToIdle(resumeMonitoring = true) {
         }
         if (resumeMonitoring && isDeviceConnected && monitorTimer === null) startLiveTelemetryLoop();
     }
-    toggleFanInput();
+    renderFanControlInputs();
     toggleStressWorkloadOptions();
 }
 
@@ -2060,24 +2356,19 @@ function toggleStressWorkloadOptions() {
     if (stressCaption) stressCaption.innerText = geekbenchEnabled
         ? 'Runs Geekbench alone with the current PL1. Scores and telemetry are saved when it completes.'
         : 'Runs the workload only. Watch temperature, power, and throttle status.';
-    const autoTuneButton = document.getElementById('auto-tune-start-button');
-    const autoTuneCaption = document.getElementById('auto-tune-run-caption');
-    if (autoTuneButton && !isPipelineRunning) {
-        autoTuneButton.disabled = geekbenchEnabled;
-        autoTuneButton.style.opacity = geekbenchEnabled ? '0.6' : '1.0';
-        autoTuneButton.style.cursor = geekbenchEnabled ? 'not-allowed' : 'pointer';
-    }
-    if (autoTuneCaption) {
-        autoTuneCaption.classList.toggle('disabled-reason', geekbenchEnabled);
-        autoTuneCaption.innerText = geekbenchEnabled
-            ? 'Not available in Geekbench 7 mode: changing PL1 during the run would distort scores. Select Stress Workloads to use Auto Tune.'
-            : 'Runs the workload and lowers PL1 in steps when a limit is exceeded. Exports a Power Profile when done.';
-    }
+    // Auto Tune changes PL1 during the run, which would distort Geekbench scores, so it is hidden in that mode.
+    ['tab-auto-tune', 'auto-tune-run-option'].forEach((id) => {
+        const element = document.getElementById(id);
+        if (element) element.hidden = geekbenchEnabled;
+    });
+    const runBadge = document.getElementById('run-step-badge');
+    if (runBadge) runBadge.innerText = geekbenchEnabled ? '2' : '3';
+    renderAutoTunePlanHint();
     if (isPipelineRunning) return;
 
     const aquariumEnabled = document.querySelector('input[name="stress-workload"][value="aquarium"]')?.checked;
     const fishCount = document.getElementById('aquarium-fish-count');
-    if (fishCount) fishCount.disabled = !aquariumEnabled;
+    if (fishCount) fishCount.disabled = Boolean(verifyPreparationControls) || !aquariumEnabled;
     if (geekbenchEnabled && !geekbenchWasEnabled) {
         requestGeekbenchPackage();
     }
@@ -2373,6 +2664,7 @@ function startThermalPipeline(options = {}) {
         stopPipelineCountdown();
         finishGeekbenchRun(true);
         finishVerifyRun(true);
+        stopAutoTuneSession(true);
         restoreAllUiToIdle();
         return;
     }
@@ -2401,7 +2693,7 @@ function startThermalPipeline(options = {}) {
         if (element) element.innerText = '-- W';
     }
 
-    lockGlobalUiForPipeline();
+    lockGlobalUiForPipeline(options.source === 'verify');
     resetThermalTuneTracking();
     chartingActive = true;
     if (!wasMonitoringBeforePipeline) {
@@ -2429,7 +2721,6 @@ function startThermalPipeline(options = {}) {
     }
     if (!geekbenchMode && !autoTuneDryRun) {
         beginVerifyRun(workloads, Number(sec), options.source || 'stress');
-        if (verifyRun && options.fanFloor) verifyRun.fanFloor = options.fanFloor;
     }
     if (options.source === 'verify') {
         const verifyButton = document.getElementById('verify-start-button');
@@ -2507,22 +2798,36 @@ function findFanCoolingDevice(config) {
     };
 }
 
-function buildHalFanFloorConfig(config, deviceName, state) {
-    const updated = JSON.parse(JSON.stringify(config));
-    const sensors = Array.isArray(updated.Sensors)
-        ? updated.Sensors
-        : Object.values(updated.Sensors || {});
-    const sourceSensor = sensors.find((sensor) =>
-        sensor?.Name && !sensor.Name.startsWith('VIRTUAL-TPTS-FAN-FLOOR-')
-        && !sensor.isDisabled && Array.isArray(sensor.BindedCdevInfo)
-        && sensor.BindedCdevInfo.some((binding) => binding?.CdevRequest === deviceName)
-    );
-    if (!sourceSensor) throw new Error(`No Thermal HAL sensor is bound to ${deviceName}.`);
-    if (!Number.isInteger(state) || state < 1) throw new Error('Fan floor state must be a positive integer.');
+// Key under which the bindings changed by a fan hold keep their original values, so the hold can be undone exactly.
+const HAL_FAN_HOLD_BACKUP_KEY = 'TptsFanHoldBackup';
+// The backend looks for this sensor name prefix to confirm and release a fan hold.
+const HAL_FAN_HOLD_SENSOR_PREFIX = 'VIRTUAL-TPTS-FAN-FLOOR-';
 
-    const floorName = `VIRTUAL-TPTS-FAN-FLOOR-${deviceName}`;
-    const floorSensor = {
-        Name: floorName,
+function thermalJsonSensors(config) {
+    return Array.isArray(config.Sensors) ? config.Sensors : Object.values(config.Sensors || {});
+}
+
+// Locks a Thermal HAL fan at `state`: an always-active sensor requests it, and every other binding of the fan is capped at it.
+function buildHalFanHoldConfig(config, deviceName, state) {
+    const updated = JSON.parse(JSON.stringify(config));
+    const sensors = thermalJsonSensors(updated).filter((sensor) => sensor?.Name && !sensor.Name.startsWith(HAL_FAN_HOLD_SENSOR_PREFIX) && !sensor.isDisabled);
+    const sourceSensor = sensors.find((sensor) => Array.isArray(sensor.BindedCdevInfo)
+        && sensor.BindedCdevInfo.some((binding) => binding?.CdevRequest === deviceName));
+    if (!sourceSensor) throw new Error(`No Thermal HAL sensor is bound to ${deviceName}.`);
+    if (!Number.isInteger(state) || state < 1) throw new Error('Fan state must be a positive integer.');
+
+    const backup = Array.isArray(updated[HAL_FAN_HOLD_BACKUP_KEY]) ? updated[HAL_FAN_HOLD_BACKUP_KEY] : [];
+    sensors.forEach((sensor) => (sensor.BindedCdevInfo || []).forEach((binding) => {
+        if (binding?.CdevRequest !== deviceName) return;
+        backup.push({ Sensor: sensor.Name, CdevRequest: deviceName, LimitInfo: binding.LimitInfo ?? null, CdevCeiling: binding.CdevCeiling ?? null });
+        if (Array.isArray(binding.LimitInfo)) binding.LimitInfo = binding.LimitInfo.map((value) => (Number.isFinite(value) ? Math.min(value, state) : value));
+        binding.CdevCeiling = Array(7).fill(state);
+    }));
+    updated[HAL_FAN_HOLD_BACKUP_KEY] = backup;
+
+    const holdName = `${HAL_FAN_HOLD_SENSOR_PREFIX}${deviceName}`;
+    const holdSensor = {
+        Name: holdName,
         Type: 'UNKNOWN',
         SendCallback: false,
         SendPowerHint: false,
@@ -2542,21 +2847,39 @@ function buildHalFanFloorConfig(config, deviceName, state) {
     };
 
     if (Array.isArray(updated.Sensors)) {
-        updated.Sensors = updated.Sensors.filter((sensor) => sensor?.Name !== floorName);
-        updated.Sensors.push(floorSensor);
+        updated.Sensors = updated.Sensors.filter((sensor) => sensor?.Name !== holdName);
+        updated.Sensors.push(holdSensor);
     } else {
-        updated.Sensors = Object.fromEntries(Object.entries(updated.Sensors || {}).filter(([, sensor]) => sensor?.Name !== floorName));
-        updated.Sensors[floorName] = floorSensor;
+        updated.Sensors = Object.fromEntries(Object.entries(updated.Sensors || {}).filter(([, sensor]) => sensor?.Name !== holdName));
+        updated.Sensors[holdName] = holdSensor;
     }
     return updated;
 }
 
+function readHalFanHoldTargets(config) {
+    return thermalJsonSensors(config)
+        .filter((sensor) => typeof sensor?.Name === 'string' && sensor.Name.startsWith(HAL_FAN_HOLD_SENSOR_PREFIX))
+        .map((sensor) => ({ name: sensor.Name.slice(HAL_FAN_HOLD_SENSOR_PREFIX.length), state: Number(sensor.BindedCdevInfo?.[0]?.LimitInfo?.[1]) }))
+        .filter((target) => Number.isInteger(target.state) && target.state > 0);
+}
+
+// Removes a fan hold and puts back the binding values it changed.
 function removeTemporaryHalFanFloors(config) {
-    const isTemporaryFloor = (sensor) => typeof sensor?.Name === 'string' && sensor.Name.startsWith('VIRTUAL-TPTS-FAN-FLOOR-');
+    const isHoldSensor = (sensor) => typeof sensor?.Name === 'string' && sensor.Name.startsWith(HAL_FAN_HOLD_SENSOR_PREFIX);
+    const sensors = thermalJsonSensors(config);
+    (Array.isArray(config[HAL_FAN_HOLD_BACKUP_KEY]) ? config[HAL_FAN_HOLD_BACKUP_KEY] : []).forEach((entry) => {
+        const binding = sensors.find((sensor) => sensor?.Name === entry.Sensor)?.BindedCdevInfo?.find((item) => item?.CdevRequest === entry.CdevRequest);
+        if (!binding) return;
+        ['LimitInfo', 'CdevCeiling'].forEach((key) => {
+            if (entry[key] === null || entry[key] === undefined) delete binding[key];
+            else binding[key] = entry[key];
+        });
+    });
+    delete config[HAL_FAN_HOLD_BACKUP_KEY];
     if (Array.isArray(config.Sensors)) {
-        config.Sensors = config.Sensors.filter((sensor) => !isTemporaryFloor(sensor));
+        config.Sensors = config.Sensors.filter((sensor) => !isHoldSensor(sensor));
     } else if (config.Sensors && typeof config.Sensors === 'object') {
-        config.Sensors = Object.fromEntries(Object.entries(config.Sensors).filter(([, sensor]) => !isTemporaryFloor(sensor)));
+        config.Sensors = Object.fromEntries(Object.entries(config.Sensors).filter(([, sensor]) => !isHoldSensor(sensor)));
     }
     return config;
 }
@@ -2603,7 +2926,6 @@ function buildThermalTuneReference(trigger) {
     const fanCoolingOverlay = buildFanCoolingOverlay(baseConfig, thresholds);
     const currentPl1 = Number(document.getElementById('tune-pl1')?.value);
     const currentPl2 = Number(document.getElementById('tune-pl2')?.value);
-    const currentPl4 = Number(document.getElementById('tune-pl4')?.value);
     return {
         ...baseConfig,
         schemaVersion: 1,
@@ -2616,8 +2938,8 @@ function buildThermalTuneReference(trigger) {
             thresholdsCelsius: thresholds,
             fanCoolingOverlay,
             triggeredBy: trigger,
-            powerBeforeWatts: { pl1: currentPl1 + Number(document.getElementById('auto-tune-pl1-step')?.value || 0), pl2: currentPl2, pl4: currentPl4 },
-            powerAfterWatts: { pl1: currentPl1, pl2: currentPl2, pl4: currentPl4 },
+            powerBeforeWatts: { pl1: currentPl1 + Number(document.getElementById('auto-tune-pl1-step')?.value || 0), pl2: currentPl2 },
+            powerAfterWatts: { pl1: currentPl1, pl2: currentPl2 },
             note: 'Reference only. Review and apply manually; TPTS does not write this JSON automatically.'
         }
     };
@@ -2638,7 +2960,8 @@ function getThermalTuneControlSettings() {
     return {
         stepWatts: Number(document.getElementById('auto-tune-pl1-step')?.value),
         minimumPl1Watts: Number(document.getElementById('auto-tune-pl1-min')?.value),
-        settleSeconds: Number(document.getElementById('auto-tune-settle-seconds')?.value) || 15,
+        settleSeconds: Number(document.getElementById('auto-tune-settle-seconds')?.value) || 90,
+        reductionIntervalSeconds: 15,
         hysteresisCelsius: 2
     };
 }
@@ -2696,7 +3019,7 @@ function evaluateThermalTuneGuard() {
     thermalTuneAverages = averages;
     const trigger = Object.entries(averages).find(([sensor, value]) => Number.isFinite(thresholds[sensor]) && value >= thresholds[sensor]);
     const statusEl = document.getElementById('auto-tune-status');
-    const cooldownElapsed = thermalTuneLastAdjustmentAt === null || now - thermalTuneLastAdjustmentAt >= control.settleSeconds * 1000;
+    const cooldownElapsed = thermalTuneLastAdjustmentAt === null || now - thermalTuneLastAdjustmentAt >= control.reductionIntervalSeconds * 1000;
     const emergency = latestTcc || latestProchot;
     if ((trigger || emergency) && cooldownElapsed) {
         const reason = emergency
@@ -2704,7 +3027,7 @@ function evaluateThermalTuneGuard() {
             : `${trigger[0].toUpperCase()} ${trigger[0] === 'soc' ? `${windowSeconds}s average` : 'temperature'} reached ${thresholds[trigger[0]].toFixed(1)} C`;
         const nextPl1 = Math.max(control.minimumPl1Watts, Math.round((currentPl1 - control.stepWatts) / powerLimitStep()) * powerLimitStep());
         adjustThermalTunePl1(nextPl1, reason, sources, now);
-        if (statusEl) statusEl.innerText = `Auto Tune reduced PL1 after ${reason}. EC fan control remains automatic.`;
+        if (statusEl) statusEl.innerText = `Auto Tune reduced PL1 after ${reason}.`;
         return;
     }
 
@@ -2735,68 +3058,249 @@ function escapeHtml(text) {
     return `${text}`.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
 
-function renderThermalTuneResult(session, trigger) {
+const AUTO_TUNE_COOLDOWN_MIN_SECONDS = 10;
+const AUTO_TUNE_COOLDOWN_MAX_SECONDS = 120;
+
+function getAutoTuneRunCount() {
+    const runs = Number(document.getElementById('auto-tune-runs')?.value);
+    return Number.isInteger(runs) && runs >= 1 && runs <= 20 ? runs : null;
+}
+
+function renderAutoTunePlanHint() {
+    const hintEl = document.getElementById('auto-tune-plan-hint');
+    if (!hintEl) return;
+    const runs = getAutoTuneRunCount();
+    const duration = Number(document.getElementById('duration')?.value);
+    const hold = Number(document.getElementById('auto-tune-settle-seconds')?.value);
+    if (!runs || !(duration > 0)) {
+        hintEl.innerText = '';
+        return;
+    }
+    // PL1 can only recover inside a run that outlasts the recovery hold.
+    const tooShort = Number.isFinite(hold) && duration <= hold;
+    hintEl.innerText = `${runs} run${runs === 1 ? '' : 's'} \u00d7 ${duration} s \u2248 ${Math.ceil(runs * duration / 60)} min, plus a cooldown between runs.${tooShort ? ` Duration is not longer than the ${hold} s recovery hold, so PL1 can only go down; set a longer Duration in step 1.` : ''}`;
+    hintEl.style.color = tooShort ? '#ffaa00' : '';
+}
+
+function setAutoTuneActionsVisible(visible) {
+    ['auto-tune-apply', 'auto-tune-json'].forEach((id) => {
+        const button = document.getElementById(id);
+        if (button) button.hidden = !visible;
+    });
+}
+
+// Recommended PL1 is the lowest PL1 a completed run ended on: the value that met the limits every time.
+function summarizeAutoTuneSession(session) {
+    const finished = session.completed.filter((run) => !run.aborted);
+    const recommendedPl1 = finished.length ? Math.min(...finished.map((run) => run.finalPl1)) : null;
+    const last = finished[finished.length - 1];
+    const settled = Boolean(last) && finished.length === session.runs && last.reductions === 0 && Math.abs(last.finalPl1 - recommendedPl1) < 0.001;
+    return { recommendedPl1, settled, finishedRuns: finished.length };
+}
+
+function renderAutoTuneSession(session, final) {
     const resultEl = document.getElementById('auto-tune-result');
     const summaryEl = document.getElementById('auto-tune-summary');
     const stateEl = document.getElementById('auto-tune-result-state');
-    if (!resultEl || !summaryEl || !stateEl) return;
-    const thresholds = getThermalTuneThresholds();
-    const windowSeconds = getThermalTuneSocWindowSeconds();
-    const currentPl1 = Number(document.getElementById('tune-pl1')?.value);
+    const summary = summarizeAutoTuneSession(session);
+    if (!resultEl || !summaryEl || !stateEl) return summary;
     const html = [];
     const line = (text, cls = '') => html.push(cls ? `<span class="${cls}">${escapeHtml(text)}</span>` : escapeHtml(text));
-
-    const startedAt = new Date(session.startedAt);
-    const workloads = (session.workloads || []).join(' + ') || 'unknown';
-    const startedText = startedAt.toLocaleString('en-US', { year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-    line(`Test: ${workloads} (${session.duration}s) · ${startedText}`, 'tune-muted');
-    if (trigger) {
-        line(`PL1 adjustments: ${session.adjustments.length}`, 'tune-action');
-        session.adjustments.forEach((adjustment) => {
-            line(`${adjustment.atSeconds}s: ${adjustment.reason}; PL1 ${formatTuneValue(adjustment.pl1Before, 3, ' W')} -> ${formatTuneValue(adjustment.pl1After, 3, ' W')}`, 'tune-action');
-        });
-    } else {
-        line('PL1 adjustments: none', 'tune-ok');
-        line(`PL1: ${formatTuneValue(currentPl1, 3, ' W')} (unchanged)`);
-    }
-    html.push('');
-
     const col = (text, width) => `${text}`.padEnd(width);
-    line(`${col('Sensor', 8)}${col('Peak', 10)}${col('Final', 10)}${col('Limit', 10)}Status`, 'tune-muted');
-    ['soc', 'tsr0', 'tsr1'].forEach((sensor) => {
-        const peak = thermalTunePeaks[sensor];
-        const final = thermalTuneLatest[sensor];
-        const limit = thresholds[sensor];
-        let status;
-        let cls = '';
-        if (!Number.isFinite(peak)) {
-            status = 'NO DATA';
-            cls = 'tune-muted';
-        } else if (peak >= limit) {
-            status = sensor === 'soc' ? 'PEAK > LIMIT (avg OK)' : 'PEAK > LIMIT';
-            cls = 'tune-warn';
-        } else {
-            status = 'OK';
-            cls = 'tune-ok';
-        }
-        line(`${col(sensor.toUpperCase(), 8)}${col(formatTuneValue(peak, 1, ' °C'), 10)}${col(formatTuneValue(final, 1, ' °C'), 10)}${col(formatTuneValue(limit, 1, ' °C'), 10)}${status}`, cls);
+    const watts = (value) => formatTuneValue(value, 3, ' W');
+    const startedText = new Date(session.startedAt).toLocaleString('en-US', { year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+
+    line(`Auto Tune \u00b7 ${session.workloads.join(' + ')} (${session.duration}s per run) \u00b7 ${startedText} \u00b7 Fan: ${session.fanText}`, 'tune-muted');
+    line(`${col('Run', 5)}${col('Start PL1', 12)}${col('End PL1', 12)}${col('PL1 steps', 16)}Peak SoC / TSR0 / TSR1`, 'tune-muted');
+    session.completed.forEach((run) => {
+        const peaks = ['soc', 'tsr0', 'tsr1'].map((sensor) => formatTuneValue(run.peaks[sensor], 1)).join(' / ');
+        line(`${col(run.run, 5)}${col(watts(run.startPl1), 12)}${col(watts(run.finalPl1), 12)}${col(`${run.reductions} down, ${run.recoveries} up`, 16)}${peaks} \u00b0C${run.aborted ? '  (stopped early)' : ''}`,
+            run.aborted ? 'tune-warn' : run.reductions ? 'tune-action' : 'tune-ok');
     });
     html.push('');
 
-    if (trigger) {
-        line(`Final PL1: ${formatTuneValue(currentPl1, 3, ' W')} · EC fan control: automatic`);
-        line(`SoC evaluation reference: ${windowSeconds}s average. Verify the profile with a longer workload before using it as a sustained limit.`, 'tune-muted');
+    if (!final) {
+        line(`Run ${session.completed.length + 1} of ${session.runs} starts after the cooldown.`, 'tune-muted');
+    } else if (summary.recommendedPl1 === null) {
+        line('No run finished, so there is no recommendation.', 'tune-warn');
     } else {
-        line(`Next step: ${formatTuneValue(currentPl1, 3, ' W')} passed. Run longer to confirm.`, 'tune-muted');
+        line(`Recommended PL1: ${watts(summary.recommendedPl1)} (lowest end-of-run PL1 in ${summary.finishedRuns} run${summary.finishedRuns === 1 ? '' : 's'}; started at ${watts(session.startingPl1)})`, 'tune-action');
+        if (summary.settled) line('Settled: the last run held this value without a reduction.', 'tune-ok');
+        else if (summary.finishedRuns < session.runs) line(`Stopped after ${summary.finishedRuns} of ${session.runs} runs, so the value may not have settled.`, 'tune-warn');
+        else line(`Not settled: the final run made ${last.reductions} PL1 reduction(s) and ${last.recoveries} recovery step(s). Use more or longer runs before relying on this value.`, 'tune-warn');
+        line(`Limits: SoC ${session.thresholds.soc} \u00b0C (${session.socWindowSeconds}s average) \u00b7 TSR0 ${session.thresholds.tsr0} \u00b0C \u00b7 TSR1 ${session.thresholds.tsr1} \u00b0C`, 'tune-muted');
+        line(`The pre-run PL1 (${watts(session.restorePl1Watts)}) is restored when Auto Tune ends. Apply to Device keeps the recommendation until reboot.`, 'tune-muted');
+        line('Review Tuned Thermal HAL JSON opens a JSON capped at the recommendation; nothing is saved until you save it.', 'tune-muted');
     }
 
     resultEl.hidden = false;
-    stateEl.innerText = trigger ? 'Power reduced' : 'Completed';
+    stateEl.innerText = !final ? `Run ${session.completed.length}/${session.runs} done`
+        : summary.recommendedPl1 === null ? 'Stopped' : summary.settled ? 'Recommendation ready' : 'Recommendation (not settled)';
     summaryEl.innerHTML = html.join('\n');
     const titleEl = document.getElementById('auto-tune-result-title');
     if (titleEl) titleEl.innerText = '\u2699 Auto Tune Result';
     const downloadEl = document.getElementById('auto-tune-download');
-    if (downloadEl) downloadEl.innerText = 'Download Power Profile';
+    if (downloadEl) { downloadEl.innerText = 'Download Power Profile'; downloadEl.title = ''; }
+    setAutoTuneActionsVisible(final && summary.recommendedPl1 !== null);
+    return summary;
+}
+
+function beginAutoTuneRun() {
+    const session = autoTuneSession;
+    const runIndex = session.completed.length + 1;
+    // startingPl1 is the ceiling PL1 may recover to, so every run keeps the session's first value.
+    autoTuneDryRun = {
+        runIndex, thresholds: session.thresholds, workloads: session.workloads, duration: session.duration,
+        startedAt: Date.now(), startingPl1: session.startingPl1, runStartPl1: Number(document.getElementById('tune-pl1')?.value), adjustments: []
+    };
+    resetThermalTuneTracking();
+    thermalTuneAverages = {};
+    const statusEl = document.getElementById('auto-tune-status');
+    if (statusEl) statusEl.innerText = `Auto Tune run ${runIndex}/${session.runs} in progress. Fan: ${session.fanText}. SoC uses a ${session.socWindowSeconds}s average.`;
+}
+
+function startAutoTuneCooldown() {
+    const session = autoTuneSession;
+    const next = session.completed.length + 1;
+    // Late finish lines from the run that just ended must not end the session.
+    pipelineAwaitingStart = true;
+    const startedAt = Date.now();
+    startPipelineCountdown(AUTO_TUNE_COOLDOWN_MAX_SECONDS, `Cooling down for run ${next}/${session.runs}, at most`);
+    const statusEl = document.getElementById('auto-tune-status');
+    if (statusEl) statusEl.innerText = `Run ${next - 1}/${session.runs} done. Cooling down below the recovery band before run ${next}.`;
+    session.cooldownTimer = setInterval(() => {
+        const elapsed = (Date.now() - startedAt) / 1000;
+        const cooled = Object.entries(readThermalTuneSources()).every(([sensor, value]) =>
+            !Number.isFinite(session.thresholds[sensor]) || value <= session.thresholds[sensor] - session.control.hysteresisCelsius);
+        if (elapsed < AUTO_TUNE_COOLDOWN_MIN_SECONDS || (!cooled && elapsed < AUTO_TUNE_COOLDOWN_MAX_SECONDS)) return;
+        clearInterval(session.cooldownTimer);
+        session.cooldownTimer = null;
+        if (autoTuneSession !== session || !isPipelineRunning) return;
+        beginAutoTuneRun();
+        const fishCount = document.getElementById('aquarium-fish-count')?.value || '30000';
+        const geekbench = getGeekbenchSelection();
+        startPipelineCountdown(session.duration, `Run ${next}/${session.runs}`);
+        appendConsole(`[TPTS Pipeline] Auto Tune run ${next}/${session.runs}: ${session.workloads.join(', ')} (${session.duration}s).`);
+        sendAdb(['START_AUTOPILOT_PIPELINE', String(session.duration), session.workloads.join(','), fishCount, geekbench.cpu, geekbench.gpu]);
+    }, 1000);
+}
+
+// Ends an Auto Tune session that will not continue (stopped by the user or the device went away).
+function stopAutoTuneSession(render = false) {
+    const session = autoTuneSession;
+    if (session?.cooldownTimer) clearInterval(session.cooldownTimer);
+    if (session && render) {
+        if (autoTuneDryRun) finishAutoTuneDryRun(true);
+        else finalizeAutoTuneSession(session);
+    }
+    autoTuneDryRun = null;
+    autoTuneSession = null;
+}
+
+function restoreAutoTuneStartingPl1(session) {
+    const input = document.getElementById('tune-pl1');
+    if (!input || !session || typeof session.restorePl1Input !== 'string') return false;
+    input.value = session.restorePl1Input;
+    if (session.restorePl1UserEdited) input.dataset.userEdited = '1';
+    else delete input.dataset.userEdited;
+    const restored = isDeviceConnected && applyPowerLimits() === true;
+    syncAutoTuneStartHint();
+    if (restored) appendConsole(`[Auto Tune] Restored the pre-run PL1 setting: ${formatPowerWatts(Number(input.value))} W. The recommendation was not applied.`);
+    else appendConsole(`[Auto Tune] Could not restore the pre-run PL1 setting${isDeviceConnected ? '' : ' because the device is disconnected'}.`);
+    return restored;
+}
+
+function finalizeAutoTuneSession(session) {
+    const summary = renderAutoTuneSession(session, true);
+    const stoppedEarly = summary.finishedRuns < session.runs;
+    const finalPl1 = Number(document.getElementById('tune-pl1')?.value);
+    autoTuneResult = {
+        schemaVersion: 1,
+        profileName: `auto-tune-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+        source: 'tpts-auto-tune',
+        device: { product: deviceProductName, platform: devicePlatformName },
+        fanControl: session.fanText,
+        workloads: session.workloads,
+        runDurationSeconds: session.duration,
+        runsRequested: session.runs,
+        runsCompleted: summary.finishedRuns,
+        stoppedEarly,
+        settled: summary.settled,
+        limits: session.thresholds,
+        socAveragingPeriodSeconds: session.socWindowSeconds,
+        recovery: { holdSeconds: session.control.settleSeconds, hysteresisCelsius: session.control.hysteresisCelsius },
+        power: { startingPl1Watts: session.startingPl1, recommendedPl1Watts: summary.recommendedPl1, finalPl1Watts: finalPl1, pl2Watts: session.pl2 },
+        runs: session.completed
+    };
+    restoreAutoTuneStartingPl1(session);
+    document.getElementById('auto-tune-result')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const statusEl = document.getElementById('auto-tune-status');
+    if (statusEl) statusEl.innerText = summary.recommendedPl1 === null
+        ? 'Auto Tune stopped before a run finished.'
+        : `Auto Tune ${stoppedEarly ? 'stopped' : 'finished'}: recommended PL1 ${formatPowerWatts(summary.recommendedPl1)} W. Apply it to the device, review the tuned Thermal HAL JSON, or download the profile.`;
+    if (summary.recommendedPl1 !== null) appendConsole(`[Auto Tune] Recommended PL1 ${formatPowerWatts(summary.recommendedPl1)} W after ${summary.finishedRuns} run(s)${summary.settled ? '' : ' (not settled)'}.`);
+}
+
+function applyAutoTuneRecommendation() {
+    const pl1 = autoTuneResult?.power?.recommendedPl1Watts;
+    if (!Number.isFinite(pl1)) return alert('Run Auto Tune to completion first.');
+    if (!isDeviceConnected) return alert('Connect device first!');
+    if (isPipelineRunning) return alert('Wait for the running test to finish.');
+    const pl1Input = document.getElementById('tune-pl1');
+    if (!pl1Input) return;
+    pl1Input.value = formatPowerWatts(pl1);
+    pl1Input.dataset.userEdited = '1';
+    if (applyPowerLimits() !== true) return;
+    syncAutoTuneStartHint();
+    const statusEl = document.getElementById('auto-tune-status');
+    if (statusEl) statusEl.innerText = `Applied the recommended PL1 ${formatPowerWatts(pl1)} W to the device. It lasts until a reboot or Reset to System Default.`;
+}
+
+// Caps the Thermal HAL's power-cap cooling devices at pl1Watts so the HAL never raises PL1 above the tuned value.
+function buildTunedPowerCapConfig(config, pl1Watts) {
+    const updated = JSON.parse(JSON.stringify(config));
+    const powerCaps = (Array.isArray(updated.CoolingDevices) ? updated.CoolingDevices : [])
+        .filter((device) => device?.PowerCap && Array.isArray(device.State2Power) && device.State2Power.some(Number.isFinite));
+    if (!powerCaps.length) return { changed: false, reason: 'The Thermal HAL JSON on this device has no power-cap cooling device, so there is nothing to tune in it. Use Apply to Device instead.' };
+    const capped = new Map();
+    const notes = [];
+    powerCaps.forEach((device) => {
+        // State2Power is in thermal units; State2Power / Multiplier is the microwatt value written to the device.
+        const unitsPerWatt = 1e6 * (Number.isFinite(device.Multiplier) && device.Multiplier > 0 ? device.Multiplier : 1);
+        const cap = Math.round(pl1Watts * unitsPerWatt);
+        const currentMax = Math.max(...device.State2Power.filter(Number.isFinite));
+        if (currentMax <= cap) return;
+        device.State2Power = [cap, ...device.State2Power.filter((value) => Number.isFinite(value) && value < cap)];
+        capped.set(device.Name, cap);
+        notes.push(`${device.Name} maximum ${formatPowerWatts(currentMax / unitsPerWatt)} W \u2192 ${formatPowerWatts(pl1Watts)} W`);
+    });
+    if (!capped.size) return { changed: false, reason: `The Thermal HAL already limits PL1 to ${formatPowerWatts(pl1Watts)} W or less, so its JSON needs no change.` };
+    // A PID budget above the cap would delay throttling; only sensors that drive just this device have a budget in its units.
+    thermalJsonSensors(updated).forEach((sensor) => {
+        const bindings = Array.isArray(sensor?.BindedCdevInfo) ? sensor.BindedCdevInfo : [];
+        if (!sensor?.PIDInfo || bindings.length !== 1 || !capped.has(bindings[0]?.CdevRequest)) return;
+        const cap = capped.get(bindings[0].CdevRequest);
+        ['S_Power', 'MinAllocPower', 'MaxAllocPower'].forEach((key) => {
+            if (Array.isArray(sensor.PIDInfo[key])) sensor.PIDInfo[key] = sensor.PIDInfo[key].map((value) => (typeof value === 'number' && value > cap ? cap : value));
+        });
+    });
+    return { changed: true, config: updated, summary: notes.join('; ') };
+}
+
+function openTunedThermalJson() {
+    const pl1 = autoTuneResult?.power?.recommendedPl1Watts;
+    if (!Number.isFinite(pl1)) return alert('Run Auto Tune to completion first.');
+    if (!thermalJsonLoadedText) return alert('Load the Thermal HAL JSON from the device first (Manual Tune, Thermal HAL JSON).');
+    const result = buildTunedPowerCapConfig(JSON.parse(thermalJsonLoadedText), pl1);
+    if (!result.changed) return alert(result.reason);
+    const editor = document.getElementById('thermal-json-editor');
+    if (!editor) return;
+    editor.value = JSON.stringify(result.config, null, 2);
+    thermalJsonPreviewOnly = false;
+    openThermalJsonEditor(false);
+    const message = `Tuned Thermal HAL JSON is in the editor for review (${result.summary}). Nothing is written until you press Save to Device.`;
+    setThermalJsonStatus(message);
+    appendConsole(`[Auto Tune] ${message}`);
 }
 
 function updateAutoTuneObjectiveHint() {
@@ -2812,41 +3316,56 @@ function updateAutoTuneObjectiveHint() {
 
 function startAutoTuneDryRun() {
     if (!isDeviceConnected) return alert('Connect device first!');
-    if (isPipelineRunning) return;
+    if (isPipelineRunning) {
+        if (autoTuneSession) return startThermalPipeline();
+        return;
+    }
     const thresholds = getThermalTuneThresholds();
     if (Object.values(thresholds).some((value) => !Number.isFinite(value) || value < 1 || value > 120)) return alert('Set valid SOC, TSR0, and TSR1 temperature limits.');
     const control = getThermalTuneControlSettings();
     if (!Number.isFinite(control.stepWatts) || control.stepWatts < 0.125 || !Number.isFinite(control.minimumPl1Watts) || control.minimumPl1Watts < 0.125 || !Number.isFinite(control.settleSeconds) || control.settleSeconds < 5) return alert('Set valid Auto Tune PL1 step, minimum PL1, and recovery hold values.');
-    const pl1 = Number(document.getElementById('tune-pl1')?.value);
+    const pl1Input = document.getElementById('tune-pl1');
+    const pl1 = getAutoTuneStartingPl1();
     const pl2 = Number(document.getElementById('tune-pl2')?.value);
-    const pl4 = Number(document.getElementById('tune-pl4')?.value);
-    if (![pl1, pl2, pl4].every((value) => Number.isFinite(value) && value > 0)) return alert('Set PL1, PL2, and PL4 before starting Auto Tune.');
+    if (![pl1, pl2].every((value) => Number.isFinite(value) && value > 0)) return alert('Set PL1 and PL2 before starting Auto Tune.');
     if (control.minimumPl1Watts > pl1) return alert('Minimum PL1 must not exceed the starting PL1.');
     if (isGeekbenchMode()) return alert('Auto Tune adjusts PL1 during the run, which would distort Geekbench scores. Switch the Stress Test mode to Stress Workloads first.');
     const workloads = getSelectedWorkloads();
     if (!workloads.length) return alert('Select at least one stress workload.');
+    const runs = getAutoTuneRunCount();
+    if (!runs) return alert('Set the number of Auto Tune runs between 1 and 20.');
     const duration = Number(document.getElementById('duration')?.value || 60);
-    autoTuneDryRun = { thresholds, workloads, duration, startedAt: Date.now(), startingPl1: pl1, adjustments: [] };
+    const localController = isLocalTarget(connectedDeviceTarget);
+    const controller = localController ? 'Android device' : 'computer';
+    const screenNote = localController ? 'Keep the screen on.' : 'The screen may turn off.';
+    if (!confirm(`Auto Tune (${runs} runs): Keep the ${controller} awake and this page open. ${screenNote} Sleep or disconnect may stop it. Continue?`)) return;
+    const priorPl1 = pl1Input.value;
+    const priorPl1UserEdited = pl1Input.dataset.userEdited === '1';
+    pl1Input.value = formatPowerWatts(pl1);
+    if (applyPowerLimits() !== true) {
+        pl1Input.value = priorPl1;
+        syncAutoTuneStartHint();
+        return;
+    }
+    syncAutoTuneStartHint();
+    autoTuneSession = {
+        runs, thresholds, workloads, duration, control, pl2, startingPl1: pl1,
+        restorePl1Watts: Number(priorPl1), restorePl1Input: priorPl1, restorePl1UserEdited: priorPl1UserEdited, startedAt: Date.now(),
+        socWindowSeconds: getThermalTuneSocWindowSeconds(), fanText: describeFanSetting().text, completed: [], cooldownTimer: null
+    };
     autoTuneResult = null;
-    const downloadButton = document.getElementById('auto-tune-download');
-    if (downloadButton) downloadButton.title = 'Available after Thermal Tune generates a reference JSON.';
-    resetThermalTuneTracking();
-    thermalTuneAverages = {};
     const resultEl = document.getElementById('auto-tune-result');
     const summaryEl = document.getElementById('auto-tune-summary');
     const stateEl = document.getElementById('auto-tune-result-state');
     if (resultEl) resultEl.hidden = true;
     if (summaryEl) summaryEl.textContent = '';
     if (stateEl) stateEl.textContent = 'Running';
-    const fanMode = document.getElementById('tune-fan-mode');
-    if (fanMode) {
-        fanMode.value = 'auto';
-        applyFanSettings();
-    }
-    const fanOwner = fanGovernor() === 'thermal-hal' ? 'Thermal HAL' : 'EC';
-    const statusEl = document.getElementById('auto-tune-status');
-    if (statusEl) statusEl.innerText = `Auto Tune in progress. ${fanOwner} fan control is automatic; SoC uses a ${getThermalTuneSocWindowSeconds()}s average reference.`;
+    setAutoTuneActionsVisible(false);
+    beginAutoTuneRun();
     startThermalPipeline();
+    if (!isPipelineRunning) return stopAutoTuneSession();
+    pipelineCountdownLabel = `Run 1/${runs}`;
+    renderPipelineCountdown();
 }
 
 function finishLegacyAutoTuneDryRun() {
@@ -2897,28 +3416,31 @@ function finishLegacyAutoTuneDryRun() {
     autoTuneDryRun = null;
 }
 
-function finishAutoTuneDryRun() {
-    if (!autoTuneDryRun) return;
-    const statusEl = document.getElementById('auto-tune-status');
-    const control = getThermalTuneControlSettings();
-    const finalPl1 = Number(document.getElementById('tune-pl1')?.value);
-    autoTuneResult = {
-        schemaVersion: 1,
-        profileName: `ec-auto-tune-${new Date().toISOString().replace(/[:.]/g, '-')}`,
-        source: 'tpts-ec-auto-tune',
-        fanControl: fanGovernor() === 'thermal-hal' ? `thermal-hal (${halFanDevices.map((device) => device.name).join('/')})` : 'ectool autofanctrl',
-        limits: getThermalTuneThresholds(),
-        socAveragingPeriodSeconds: getThermalTuneSocWindowSeconds(),
-        recovery: { holdSeconds: control.settleSeconds, hysteresisCelsius: control.hysteresisCelsius },
-        power: { startingPl1Watts: autoTuneDryRun.startingPl1, finalPl1Watts: finalPl1, pl2Watts: Number(document.getElementById('tune-pl2')?.value), pl4Watts: Number(document.getElementById('tune-pl4')?.value) },
-        adjustments: autoTuneDryRun.adjustments
-    };
-    renderThermalTuneResult(autoTuneDryRun, thermalTuneTrigger);
-    document.getElementById('auto-tune-result')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    if (statusEl) statusEl.innerText = thermalTuneTriggered
-        ? 'Auto Tune completed. Download the generated power profile for review.'
-        : `Auto Tune completed without PL1 changes. SoC used a ${getThermalTuneSocWindowSeconds()}s average reference.`;
+// Records the run that just ended. Returns true when another run follows, so the pipeline lock must stay.
+function finishAutoTuneDryRun(aborted = false) {
+    const session = autoTuneSession;
+    const run = autoTuneDryRun;
     autoTuneDryRun = null;
+    if (!session || !run) return false;
+    const pl1Changes = run.adjustments.map((adjustment) => adjustment.pl1After - adjustment.pl1Before);
+    session.completed.push({
+        run: run.runIndex,
+        aborted,
+        startPl1: run.runStartPl1,
+        finalPl1: Number(document.getElementById('tune-pl1')?.value),
+        reductions: pl1Changes.filter((change) => change < 0).length,
+        recoveries: pl1Changes.filter((change) => change > 0).length,
+        peaks: { ...thermalTunePeaks },
+        adjustments: run.adjustments
+    });
+    if (!aborted && session.completed.length < session.runs) {
+        renderAutoTuneSession(session, false);
+        startAutoTuneCooldown();
+        return true;
+    }
+    autoTuneSession = null;
+    finalizeAutoTuneSession(session);
+    return false;
 }
 
 function exportAutoTuneProfile() {
@@ -3315,7 +3837,7 @@ function recordTelemetrySample() {
 
 function updateThermalZoneChart(metricKey, temperature) {
     const zone = [...thermalZoneMetricKeys.values()].find((item) => item.metricKey === metricKey);
-    if (!ctx || !zone || !chartingActive || !isMetricEnabled(metricKey)) return;
+    if (!zone) return;
     zone.latestTemperature = Math.round(temperature * 10) / 10;
 }
 
@@ -3612,10 +4134,9 @@ socket.onmessage = (event) => {
                     tuningDefaults.pl4 = Number(default601Value & 0x1FFFn) * msrPowerUnitWatts;
                     setTuningFieldDefault('tune-pl1', tuningDefaults.pl1);
                     setTuningFieldDefault('tune-pl2', tuningDefaults.pl2);
-                    setTuningFieldDefault('tune-pl4', tuningDefaults.pl4);
                     renderPowerLimitDefaultsHint();
                     syncAutoTuneStartHint();
-                    appendConsole(`[Tuning] System defaults saved: PL1=${formatPowerWatts(tuningDefaults.pl1)}W, PL2=${formatPowerWatts(tuningDefaults.pl2)}W, PL4=${formatPowerWatts(tuningDefaults.pl4)}W`);
+                    appendConsole(`[Tuning] System defaults saved: PL1=${formatPowerWatts(tuningDefaults.pl1)}W, PL2=${formatPowerWatts(tuningDefaults.pl2)}W`);
                 }
                 hasSyncedTuningDefaults = true;
             } else {
@@ -3819,6 +4340,17 @@ socket.onmessage = (event) => {
             updateHalFanInputHints();
         }
         const halBoundMatch = rawLog.match(/FAN_HAL_BOUND:\s*(\d+)/i);
+        processVerifyNetworkOutput(rawLog);
+        const networkMatch = rawLog.match(/TPTS_NET:\s*([01])/);
+        if (networkMatch) {
+            deviceOnline = networkMatch[1] === '1';
+            renderVerifyWorkloadOptions();
+        }
+        const halHoldMatch = rawLog.match(/FAN_HAL_HOLD:\s*(\d+)/i);
+        if (halHoldMatch) {
+            halFanHoldOnDevice = parseInt(halHoldMatch[1], 10) > 0;
+            adoptDeviceFanHold();
+        }
         if (halBoundMatch) {
             const bound = parseInt(halBoundMatch[1], 10);
             if (bound !== halFanBoundSensors) {
@@ -4021,9 +4553,10 @@ socket.onmessage = (event) => {
         }
 
         if (!pipelineAwaitingStart && /^FINISHED:|^\[Complete\] Pipeline finished\./im.test(rawLog)) {
-            finishAutoTuneDryRun();
-            finishVerifyRun(false);
-            restoreAllUiToIdle();
+            if (!finishAutoTuneDryRun()) {
+                finishVerifyRun(false);
+                restoreAllUiToIdle();
+            }
         }
 
         if (lowOutput.includes("connected to") || lowOutput.includes("already connected")) {
@@ -4055,6 +4588,7 @@ socket.onmessage = (event) => {
                 requestFanInventory(currentTarget);
                 setTimeout(() => requestFanInventory(currentTarget), 1200);
                 requestDeviceProfile(currentTarget);
+                requestNetworkStatus(currentTarget);
                 prefetchThermalJsonReference(currentTarget);
                 setTimeout(() => requestTuningDefaults(true), 350);
                 // Dashboard runs continuously at 1s from connect (independent of the button).
@@ -4117,11 +4651,12 @@ window.addEventListener('load', () => {
     initPowerChart();
     preparePureWebMode();
     renderFanControlInputs();
+    renderVerifyWorkloadOptions();
     toggleStressWorkloadOptions();
     syncConnectionUi();
     document.querySelectorAll('[data-metric]').forEach((input) => input.addEventListener('change', syncDashboardMetrics));
     syncDashboardMetrics();
-    ['tune-pl1', 'tune-pl2', 'tune-pl4'].forEach((id) => {
+    ['tune-pl1', 'tune-pl2'].forEach((id) => {
         const el = document.getElementById(id);
         if (!el) return;
         el.addEventListener('input', () => {

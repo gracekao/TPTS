@@ -14,14 +14,14 @@ Thermal & Power Tuning System for Android device thermal management, stress test
    - Enter the device IP in the **Device Connection** panel.
    - Click **Establish ADB Link**.
    - The Go backend prepares `iotools` and the MSR device node.
-   - Wait for status `[Connected]`, then open **Manual Tune** to load the real PL1/PL2/PL4 defaults.
+        - Wait for status `[Connected]`, then open **Manual Tune** to load the real PL1/PL2 defaults. PL4 is not changed.
 
 3. **Pre-Test Setup**:
    - Verify device connection status shows `[Connected]` (system ready for tuning & monitoring)
 
 4. **Tune or Test**:
         - Use **Live Monitor** to view real-time temperature, power, fan, and selected thermal-zone metrics.
-        - Use **Manual Tune** to change CPU power limits, select automatic/manual fan control, or edit the thermal HAL JSON. Fan control follows the detected fan governor (see **Fan governor** below). **Apply & Verify** at the bottom applies the power limits, runs the workload selected on the Stress page (default `stressapptest`, 60 s) without leaving the tab, and then shows a **Run Result** (see below).
+        - Use **Manual Tune** to change PL1/PL2, lock or release the fan, or edit the thermal HAL JSON. **Apply & Verify** checks the held setting and displays a **Run Result**. Verify checks network access each time: online runs Aquarium + stressapptest; offline runs stressapptest. Both workloads are selected by default on the Stress page and are not unchecked based on connectivity. Default Verify duration is 60 seconds.
         - Use **Stress & Auto Tune**: step 1 selects the workload, step 2 sets the optional Auto Tune limits, step 3 has **Start Stress Test** (workload only) and **Start Auto Tune** (workload plus stepwise PL1 control).
         - Before a stress test, TPTS closes Chrome and Settings, returns to the Android launcher, and clears background app processes.
         - WebGL Aquarium runs Chrome in fullscreen; system bars are restored when the test completes or is stopped.
@@ -58,21 +58,21 @@ Windows fallback: if `stress_apk/` is missing, selecting the **Geekbench 7** mod
 ### Tuning Default Value Load and Reset
 
 - After device connection, the UI auto-runs `iotools` reads from the device. On the first successful read, it saves the complete original `0x610` and `0x601` values to `/data/local/tmp/tpts_power_limit_defaults` on the device.
-- This device-side baseline remains available after an ADB disconnect or dashboard reconnection. **Reset to System Default** writes both complete saved registers back without requiring a system reboot.
+- This device-side baseline remains available after an ADB disconnect or dashboard reconnection. **Reset to System Default** restores the saved `0x610` and PL1/PL2 MMIO values without a reboot; it does not write `0x601` or PL4.
 - Register decode mapping:
   - **MSR 0x610** bits **[0:14]** ➔ **PL1**
   - **MSR 0x610** bits **[32:46]** ➔ **PL2**
         - **MSR 0x601** bits **[12:0]** ➔ **PL4**
-- Parsed values are shown beside each input and used as the initial tuning defaults.
+- PL1/PL2 parsed values are shown beside each input. The PL4 read remains internal for compatibility; there is no PL4 input or write.
 
 #### Power limit setting vs Now
 
 Each **PLx Setting** row in Thermal Tune shows two values:
 
 - **Input box**: the value **Apply Power Limits** writes. It starts at the saved system default and changes only when you edit it, apply it, or Auto Tune adjusts PL1.
-- **Now: X W** (right side, also the PL1/PL2 cards): the value the device is enforcing now. On devices that expose `/sys/class/powercap/intel-rapl-mmio:0`, this is **min(MSR, MMIO)** because the PMC enforces the lower of the two PL1 sources (the tooltip lists both); otherwise it is the MSR `0x610` / `0x601` value read every second.
+- **Now: X W** (right side, also the PL1/PL2 cards): the value the device is enforcing now. On devices that expose `/sys/class/powercap/intel-rapl-mmio:0`, this is **min(MSR, MMIO)**; otherwise it is the MSR `0x610` value.
 
-**Apply Power Limits** writes PL1/PL2 to MSR `0x610`, PL4 to MSR `0x601`, and - when the nodes exist - the same watt values to `intel-rapl-mmio:0/constraint_0/1/2_power_limit_uw`. Without the MMIO write a higher PL1 would not take effect: measured on `10.225.75.41` (lapis), MSR 30 W with MMIO still 25 W throttled to 25 W (`PBM_PL1` set) after the PL1 time window, while MSR 30 W + MMIO 30 W did not. The MMIO values present at the first connection are saved next to the MSR defaults in `/data/local/tmp/tpts_power_limit_defaults` (`MMIO_PL1=`/`MMIO_PL2=`/`MMIO_PL4=`, in uW) and **Reset to System Default** restores them too. Raising PL1 only removes the cap; the thermal HAL `package-0` cooling device (if bound) still lowers the MSR PL1 when its sensors heat up, which is the intended protection.
+**Apply Power Limits** writes PL1/PL2 to MSR `0x610` and, when available, `intel-rapl-mmio:0/constraint_0/1_power_limit_uw`. Reset restores these limits only. PL4 is never written. The CPU enforces the lower of MSR and MMIO; Thermal HAL can still lower PL1 through a bound power-cap device.
 
 `Now: 15 W (limited)` in amber means the device is below the value TPTS last applied (or the saved default if nothing was applied), so another controller lowered it. On Android desktop devices this is usually the thermal HAL: for example, on `10.225.75.53` (lapis), `init.lapis.rc` sets PL1 to 25 W at boot, and `/vendor/etc/thermal/lapis/thermal_info_config.json` defines a `package-0` power-cap cooling device (25 W down to 13 W in 0.5 W steps) bound to virtual sensors such as `VIRTUAL-SKIN-PL1` and `VIRTUAL-TOP-SOC`. During a stress test it lowered PL1 to 15 W and restored 25 W after cool-down. The firmware MMIO limit (`intel-rapl-mmio:0`) stays at 25 W; the CPU uses the lower of the two. Results recorded in this state include the thermal HAL's throttling; to test with a fixed PL1, change the thermal configuration first.
 
@@ -84,9 +84,11 @@ Thermal Tune uses the following user-defined limits:
 - **TSR0 Temperature Limit**: TSR0 uses its current reading. PL1 reduction starts when the reading exceeds the TSR0 limit.
 - **TSR1 Temperature Limit**: TSR1 uses its current reading. PL1 reduction starts when the reading exceeds the TSR1 limit.
 
-Auto Tune uses `ectool autofanctrl` before it starts, so the EC remains the sole fan governor. It uses the configured SOC averaging period as its temperature reference, while TSR0/TSR1, TCC, and PROCHOT remain immediate protection inputs. When a limit is exceeded, TPTS reduces PL1 by the configured step, waits for the recovery hold period, and only restores one PL1 step after all available sensors stay below their limits with a 2 C hysteresis margin. PL1 never rises above the user-selected starting value or below the configured minimum.
+Auto Tune preserves the selected fan control. It uses the configured SOC average while TSR0/TSR1, TCC, and PROCHOT remain immediate protection inputs. PL1 reductions have a 15-second interval. Recovery hold defaults to 90 seconds: all available sensors must continuously remain at least 2 C below their limits before restoring one step. An excursion resets the hold; it does not delay further reductions. PL1 stays between the configured minimum and the original starting value.
 
-Auto Tune does not modify `thermal_info_config.json`. On completion it exports a power profile containing the temperature limits, SOC averaging period, EC fan mode, final PL limits, and each PL1 adjustment. Thermal HAL JSON editing remains a separate, manual workflow.
+Auto Tune uses the lower of the Manual Tune PL1 input and a fresh effective `Now` reading as its starting PL1; it writes this starting limit before run 1. If no fresh `Now` is available, it uses the Manual Tune input. The displayed start value refreshes with live PL1 telemetry. Auto Tune runs 5 times by default (configurable 1-20). Each run starts at the previous run's final PL1. Between runs it waits 10-120 seconds for available sensors to fall at least 2 C below their limits; reaching the timeout does not prove cooling succeeded. At normal completion or user stop, TPTS restores the Manual Tune PL1 input that was present before the session. The recommendation is not retained unless **Apply to Device** is pressed. The recommended PL1 is the lowest final value among non-aborted runs, not a measured performance optimum. A result is settled only when all runs completed and the last run made no reductions and ended at that value. Short runs cannot validate the 90-second recovery hold.
+
+Results include per-run limits and adjustments. **Apply to Device** writes the recommended PL1. **Review Tuned Thermal HAL JSON** caps existing PowerCap state tables and related PID allocations; it opens the editor without saving. Devices without PowerCap cooling devices, including Ruby's fan-only JSON, receive no tuned JSON. Download is available without applying. Auto Tune controls are hidden in Geekbench mode.
 
 Fan control is represented through thermal HAL cooling-device votes such as `CdevRequest`, `BindedCdevInfo`, and `LimitInfo`; these values are cooling-device states, not direct fan RPM values. The actual fan behavior depends on the device's thermal driver and `WritePath` mapping.
 
@@ -94,8 +96,10 @@ Fan control is represented through thermal HAL cooling-device votes such as `Cde
 
 On connect, TPTS reads both the EC view (`ectool pwmgetnumfans` / `pwmgetfanrpm`) and the thermal HAL view (`/dev/thermal/cdev-by-name/TFN*/{cur_state,max_state}`, plus how many `CdevRequest` entries in the active `thermal_info_config.json` bind a `TFN*` device). The Fan Control heading in Manual Tune shows the result:
 
-- **Thermal HAL · TFN1**: the kernel exposes the fan as an ACPI/DPTF cooling device (`acpi-fan` driver, requires `DRIVERS_INTEL_DPTF` in coreboot) and the thermal HAL owns it. Fan duty is `cur_state × (100 / max_state)` percent (`max_state` 50 means 2 % steps). **Automatic** leaves the HAL in control. **RPM Floor (HAL)** maps the requested RPM through the measured or ACPI `_FPS` duty curve to a cooling state for **Apply & Verify**; HAL can request more cooling. The floor is removed and the previous active configuration restored when Verify completes or is stopped. A device-side watchdog provides backup restoration after the Verify duration plus startup allowance if the dashboard disconnects. TPTS never writes the TFN `cur_state` directly. `ectool pwmgetfanrpm` is read-only feedback when available. Edit `thermal_info_config.json` to tune the automatic fan curve.
-- **EC · N fans**: no `TFN*` cooling device exists (for example `10.225.75.73` atria, whose firmware does not generate the DPTF ACPI tables, so `fan.ko` never binds). TPTS reads RPM only and leaves automatic control to the platform. Manual tuning requires a supported Thermal HAL fan; TPTS does not issue `ectool` fan-control writes.
+- **Thermal HAL · TFN1**: requires active TFN bindings and a multi-state cooling device (`max_state > 1`). Duty is `cur_state × 100 / max_state` percent. **Set Fan** adds a constant cooling vote and ceilings on the other bindings to hold the chosen state exactly, suspending the automatic curve for that fan. RPM hints are measured or firmware-table estimates, not exact RPM targets. TPTS never writes `cur_state` directly; `ectool` reads RPM only on this path.
+- **EC · N fans**: when HAL cannot control a multi-state fan, **Set Fan** writes each positive integer RPM using `ectool pwmsetfanrpm <RPM> <IDX>`. **Back to Automatic** sends `ectool autofanctrl`. This path is implemented but has not been hardware-validated in this feature round.
+
+An unverified HAL setting has a 30-minute device-side watchdog. Verify re-arms it for the test duration plus startup allowance. A pass keeps the lock until release or reboot; failure or stopping restores the last verified setting, or automatic control. EC settings have no device-side expiry. JSON save/restore releases a HAL lock. JSON deployment uses root and does not switch SELinux to Permissive; the file must have a label HAL is permitted to read.
 
 The Fan Speed card shows EC RPM per fan plus the HAL duty per `TFN*` device; CSV exports add a `<TFN>_duty_pct` column next to the RPM columns.
 
@@ -106,9 +110,9 @@ Every stress run (from **Apply & Verify** in Manual Tune or **Start Stress Test*
 - **PL1**: `held` when `PBM_PL1` was observed, the last-third power average was within 1.5 W of the requested limit, and no thermal event was observed. A lower MSR or MMIO value is reported without assuming which controller changed it. `too short for PL1` is a heuristic for runs under 45 s; the actual time window depends on the device configuration.
 - **PL2**: how many samples asserted `PBM_PL2` and the burst peak.
 - **Temperature**: peak and the first `THERMAL`/`PROCHOT` sample.
-- **Fan**: EC manual mode compares its target with observed RPM. Thermal HAL RPM-floor mode reports the requested minimum and observed RPM/duty; the HAL may request a higher state, which TPTS preserves and counts as a higher cooling request, not an override failure. RPM feedback uses `ectool` when available; the command is read-only for HAL-owned fans.
+- **Fan**: HAL lock verification requires at least 90% of last-third samples at the selected state with nonzero RPM. EC verification requires average RPM within 12% of the target. Keeping either setting also requires no THERMAL/PROCHOT samples in the last third; initial burst events are reported but do not alone fail the fan check. This is a workload-scoped check, not proof of thermal safety under all conditions.
 
-The Stress page shows a `Testing with:` line (current PL1/PL2/PL4, effective PL1, fan setting) above the Run buttons, and **Download Result JSON** saves the verdict, metrics, and all samples. A lower MSR limit or a thermal event alone does not establish which controller caused it; use HAL diagnostics and traces to determine the cause.
+The Stress page shows a `Testing with:` line (PL1/PL2, effective PL1, fan setting), and **Download Result JSON** saves the verdict, metrics, and samples. Apply & Verify checks reachability immediately before each run and automatically chooses Aquarium + stressapptest online or stressapptest offline. CPU/memory stress does not substitute for a GPU saturation test.
 
 ### Active Telemetry Sources
 
@@ -135,9 +139,9 @@ Some devices reset the package energy counter every few seconds (observed on `10
 | CPU frequency | Effective (busy) frequency per core = TSC rate × ΔAPERF (MSR `0xE8`) / ΔMPERF (MSR `0xE7`) over each one-second sample, the same definition as PTAT `Effective Frequency (UCC/UCR)`. The TSC rate is calibrated from MSR `0x10` against uptime after 5 seconds (MSR `0xCE` ratio × 100 MHz before that). The card shows CPU0; logs also record every core. | `scaling_cur_freq` (a few-millisecond snapshot) only when MSR counters are unavailable; a core that stayed idle for the whole second is `NA`. | kHz / MHz, displayed as GHz | CPU Freq card, CSV `CPU_Freq_kHz` / `CPU_Eff_MHz_all` |
 | Fan count and RPM | `ectool pwmgetnumfans` and `ectool pwmgetfanrpm` | `/sys/class/hwmon/hwmon*/fan*_input` | RPM | Fan cards and CSV log |
 | Thermal HAL fan duty | `/dev/thermal/cdev-by-name/TFN*/cur_state` and `max_state` (sampler field `FAN_HAL`, e.g. `TFN1:25/50`) | `NA` when no TFN cooling device exists (EC governor) | cur_state, shown as % duty | Fan card, Fan Control governor, CSV `<TFN>_duty_pct` |
-| MMIO power limits | `/sys/class/powercap/intel-rapl-mmio:0/constraint_0/1/2_power_limit_uw` (sampler field `MMIO_PL_UW`, e.g. `25000000/55000000/163000000`) | `NA` when the node is absent; `Now` then shows the MSR value alone | uW, shown as W | `Now` = min(MSR, MMIO) on PL1/PL2/PL4, Apply/Reset write-back |
+| MMIO power limits | `/sys/class/powercap/intel-rapl-mmio:0/constraint_0/1/2_power_limit_uw` (sampler field `MMIO_PL_UW`) | `NA` when absent | uW, shown as W | PL1/PL2 effective display and Apply/Reset; PL4 is read-only internally |
 | PL1 / PL2 | MSR `0x610` | Bits `[0:14]` for PL1 and `[32:46]` for PL2; each raw unit is 1/2^N W, where N is MSR `0x606` bits `[3:0]` (0.125 W on tested PTL devices). PL values are not shown or written until the unit has been read. | W | Thermal Tune defaults and applied-limit display |
-| PL4 | MSR `0x601` | Bits `[12:0]`, using the same `0x606` power unit. | W | Thermal Tune defaults and applied-limit display |
+| PL4 | MSR `0x601` | Bits `[12:0]`, using the same `0x606` power unit. | W | Internal compatibility read only; no control or write |
 | Thermal / PROCHOT / power-limit flags | MSR `0x1B1` (package thermal status) | Bit 0: thermal status, bit 2: PROCHOT, bit 10: power-limit status. Package scope, matching PTAT; CPU0-only `0x19C` is no longer used. | Boolean | Status lamps, Thermal Events, Auto Tune emergency guard |
 | CPU Limit Reason | MSR `0x64F` (`MSR_CORE_PERF_LIMIT_REASONS`) | Bits 0–13 are current reasons, bits 16–29 are sticky logs; names follow PTAT `IA Clip Reason MSR` (`PROCHOT`, `THERMAL`, `RSR_LIMIT`, `RATL`, `VR_THERMALERT`, `VR_TDC`, `OTHER`, `PBM_PL1`, `PBM_PL2`, `MAX_TURBO_LIMIT`, `TURBO_ATTEN`). TPTS only reads the register and never clears logs. Live Monitor and stress sampling read `0x64F` on every CPU that has an MSR node, about every 100 ms inside each one-second sample window (about 1 ms per core read), and combine the results. When only `MAX_TURBO_LIMIT` / `TURBO_ATTEN` are present in the last second, Thermal Events shows `OK (at max turbo)` without a warning color; thermal reasons are red and other reasons are yellow. | Text | Thermal Events, live CSV `cpu_limit_reasons` / `cpu_limit_reasons_last_1s` / `cpu_limit_cores` / `cpu_limit_reasons_logged`, stress CSV `MSR_0x64F_all_cores` / `MSR_0x64F_active_last_1s` |
 | Rest of Package Power | Package − IA − GT | Shown only when all three are valid. Values slightly below zero from timing differences are shown as 0 W; larger negatives are unavailable. Matched PTAT `Rest of Package Power` within about 1% on `10.225.75.23` at idle. | W | Optional card, power chart, CSV |
@@ -195,9 +199,9 @@ MSR 0x64F (all cores) 0x18021000
         ↓
 【Hardware Query】 ➔ Read MSR registers (0x610 / 0x601) from device via iotools
         ↓
-【Decode Display】 ➔ Decode bits [0:14], [32:46], [12:0] as PL1/PL2/PL4
+【Decode Display】 ➔ Decode bits [0:14] and [32:46] of 0x610 as PL1/PL2
         ↓
-【Default Fill】 ➔ Tuning page fills initial PL1/PL2/PL4 defaults from device values
+【Default Fill】 ➔ Tuning page fills initial PL1/PL2 defaults from device values
 ```
 
 **Result**: System is now armed and ready for real-time power tuning & thermal monitoring
