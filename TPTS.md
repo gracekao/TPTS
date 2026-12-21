@@ -18,14 +18,16 @@ Thermal & Power Tuning System for Android device thermal management, stress test
 
 3. **Pre-Test Setup**:
    - Verify device connection status shows `[Connected]` (system ready for tuning & monitoring)
+        - On connection, TPTS runs `svc power stayon true`; it repeats the command and waits for success before Auto Tune. This keeps Android awake only while connected to external power, so leave the test device on AC. The setting persists after TPTS disconnects; restore Android's default with `svc power stayon false`.
 
 4. **Tune or Test**:
         - Use **Live Monitor** to view real-time temperature, power, fan, and selected thermal-zone metrics.
+          During Stress Test or Auto Tune, **Live** and **Auto Tune** remain accessible and metric checkboxes can be changed without changing the test. If monitoring was not already running when the test started, CSV columns remain fixed to the initial selection; later changes affect the display only.
         - Use **Manual Tune** to change PL1/PL2, lock or release the fan, or edit the thermal HAL JSON. **Apply & Verify** checks the held setting and displays a **Run Result**. Verify checks network access each time: online runs Aquarium + stressapptest; offline runs stressapptest. Both workloads are selected by default on the Stress page and are not unchecked based on connectivity. Default Verify duration is 60 seconds.
-        - Use **Stress & Auto Tune**: step 1 selects the workload, step 2 sets the optional Auto Tune limits, step 3 has **Start Stress Test** (workload only) and **Start Auto Tune** (workload plus stepwise PL1 control).
+        - Use **Stress & Auto Tune**: step 1 selects the workload, step 2 sets the optional Auto Tune limits, step 3 has **Start Stress Test** (workload only) and **Start Auto Tune** (Geekbench baseline, PL1 MAX search, and throttle profile).
         - Before a stress test, TPTS closes Chrome and Settings, returns to the Android launcher, and clears background app processes.
         - WebGL Aquarium runs Chrome in fullscreen; system bars are restored when the test completes or is stopped.
-        - **WebGL Aquarium** runs in Chrome at 60 FPS with a 1024 × 1024 canvas; choose 1 to 30,000 fish.
+        - **WebGL Aquarium** is served from the device-local TPTS server and runs offline in Chrome at 60 FPS with a 1024 × 1024 canvas; choose 1 to 30,000 fish.
         - Click **Start Stress Test** and review Temperature, Power, and Throttle Status for the selected duration.
         - To benchmark, switch the Workload mode to **Geekbench 7**, choose the CPU/GPU benchmark, and click **Start Geekbench**. Geekbench runs alone (other stress workloads are disabled; the backend also enforces this), and telemetry records until it completes.
 
@@ -42,6 +44,7 @@ Thermal & Power Tuning System for Android device thermal management, stress test
 2. Start local backend on Android:
         - `sh /data/local/tmp/TPTS/start_android.sh`
         - If run from another location (such as noexec `/sdcard`), the script first copies the folder to `/data/local/tmp/TPTS` (falling back to `su 0`) and re-runs from there.
+        - The script starts the backend that matches the device CPU (`uname -m`): `proxy/tpts_backend_linux_amd64` on x86_64, `proxy/tpts_backend_android_arm64` otherwise. Connecting from Windows or Linux pushes the same choice to the device by `ro.product.cpu.abi`, and reports in the System Log when that backend does not start.
         - The backend runs under `nohup` (log: `logs/backend.log`), so it keeps running after `adb shell` exits.
 3. The script opens `http://127.0.0.1:8080` in the device browser.
 4. In dashboard target input, enter `local`, then click **Establish ADB Link**.
@@ -84,11 +87,29 @@ Thermal Tune uses the following user-defined limits:
 - **TSR0 Temperature Limit**: TSR0 uses its current reading. PL1 reduction starts when the reading exceeds the TSR0 limit.
 - **TSR1 Temperature Limit**: TSR1 uses its current reading. PL1 reduction starts when the reading exceeds the TSR1 limit.
 
-Auto Tune preserves the selected fan control. It uses the configured SOC average while TSR0/TSR1, TCC, and PROCHOT remain immediate protection inputs. PL1 reductions have a 15-second interval. Recovery hold defaults to 90 seconds: all available sensors must continuously remain at least 2 C below their limits before restoring one step. An excursion resets the hold; it does not delay further reductions. PL1 stays between the configured minimum and the original starting value.
+Until a value is typed, each limit defaults to 5 °C below the limit the connected device reports: TjMax (MSR `0x1A2`) for the SoC, and for TSR0 and TSR1 the zone's lowest passive trip point in `/sys/class/thermal`, or its lowest hot trip when it has no passive one. A 100 °C TjMax gives an SoC limit of 95 °C. These are starting points taken from firmware settings, not component ratings. For a sensor the device reports no limit for, the default is what the loaded Thermal HAL JSON sets for that zone (`x86_pkg_temp`, `TSR0`, `TSR1`, read directly or through virtual sensors that pass it on): the target temperature of the PID that lowers PL1, or without one the first threshold of a sensor that drives no other cooling device. Fan curves are ignored. Without either, the built-in default stays (SoC 85 °C, TSR0/TSR1 60 °C). The line under the limits names the source of each default.
 
-Auto Tune uses the lower of the Manual Tune PL1 input and a fresh effective `Now` reading as its starting PL1; it writes this starting limit before run 1. If no fresh `Now` is available, it uses the Manual Tune input. The displayed start value refreshes with live PL1 telemetry. Auto Tune runs 5 times by default (configurable 1-20). Each run starts at the previous run's final PL1. Between runs it waits 10-120 seconds for available sensors to fall at least 2 C below their limits; reaching the timeout does not prove cooling succeeded. At normal completion or user stop, TPTS restores the Manual Tune PL1 input that was present before the session. The recommendation is not retained unless **Apply to Device** is pressed. The recommended PL1 is the lowest final value among non-aborted runs, not a measured performance optimum. A result is settled only when all runs completed and the last run made no reductions and ended at that value. Short runs cannot validate the 90-second recovery hold.
+Auto Tune preserves the selected fan control. It uses the configured SOC average while TSR0/TSR1, TCC, and PROCHOT remain immediate inputs. While any of them is at its limit, PL1 drops 0.25 W per step interval: 3 seconds when finding PL1 MAX and 5 seconds in the throttle profile. PL1 does not recover within a step and does not go below the step's lowest PL1; there the step keeps running and the result reports the time spent at a limit.
 
-Results include per-run limits and adjustments. **Apply to Device** writes the recommended PL1. **Review Tuned Thermal HAL JSON** caps existing PowerCap state tables and related PID allocations; it opens the editor without saving. Devices without PowerCap cooling devices, including Ruby's fan-only JSON, receive no tuned JSON. Download is available without applying. Auto Tune controls are hidden in Geekbench mode.
+Auto Tune runs a fixed plan with a 15-minute cooldown between steps:
+
+1. **Baseline Geekbench**: Geekbench 7 Single-Core, Multi-Core, and OpenCL at the system PL1/PL2, never uploaded. The scores are saved on the device in `/data/local/tmp/tpts_geekbench_baseline.json` and reused by later runs when the system PL1/PL2 are unchanged; **Re-run Geekbench baseline** measures them again.
+2. **Find PL1 MAX**: the selected stress workload for 30 minutes. It starts at the lower of the Manual Tune PL1 input and a fresh effective `Now` reading, but not below the system PL1, which is PL1 MIN. With the system PL1 as the start there is nothing to step through, so the step only observes; apply a higher PL1 in Manual Tune first to search above it. PL1 MAX is the PL1 in effect at the end when the average Package Power of the last 5 minutes is within 0.5 W of it; otherwise it is that average, rounded down to 0.25 W. It is settled only when the last 5 minutes had no PL1 reduction and no limit reached.
+3. **Geekbench at PL1 MAX**: the same benchmark with PL1 MAX applied, compared with the baseline.
+4. **Throttle profile**: the workload for 30 minutes from PL1 MAX down to PL1 MIN.
+
+At normal completion, an error, or user stop, TPTS restores the Manual Tune PL1/PL2 inputs that were present before the session. PL1 MAX is not retained unless **Apply to Device** is pressed. A workload that ends early, a Geekbench run without Single-Core and Multi-Core scores, or a step that does not finish in time ends the plan with the reason.
+
+Auto Tune is driven by the Windows/Linux dashboard, so the page must stay open and the host awake for about two hours; it is not available in Android Local Mode. TPTS runs `svc power stayon true` before Auto Tune and requires the command to succeed. The device must remain connected to AC; sleep or reboot can still interrupt the workload. The stay-on setting remains enabled after TPTS disconnects and can be reverted with `svc power stayon false`. A run that an earlier TPTS version started on the Android backend is still reported on reconnect and can be stopped there.
+
+After a host-driven Auto Tune finishes or stops, **Print / Save PDF** opens a report containing the result, phase timeline, and full-run temperature, package power / PL1, CPU frequency, fan and limit-event charts. Select **Save as PDF** in the browser print dialog. Samples are retained separately from the one-hour live CSV buffer until the page is reloaded or a new Auto Tune starts. Missing samples appear as gaps; unavailable sensor readings are not plotted, and the latest received value may be stale if a sensor stops reporting.
+
+Results list each step, PL1 MAX, the Geekbench change, and a Thermal HAL reference (power range and time at a limit). **Apply to Device** writes PL1 MAX. **Review Tuned JSON** opens a tuned Thermal HAL JSON in the editor without saving it:
+
+- When PL1 MAX is above the system PL1, it writes the Thermal HAL's stepwise throttle from the User Guide ("Dynamic cooling device control") for the SoC, TSR0, and TSR1 limits. The power-cap device's `State2Power` becomes PL1 MAX down to PL1 MIN in 0.25 W entries. Each sensor's PID gets `S_Power` = `MaxAllocPower` = PL1 MAX, `MinAllocPower` = PL1 MIN, `K_Po` = `K_Pu` = the whole range per degree, and zero integral and derivative terms; its `PassiveDelay` becomes 5 seconds, and `MaxThrottleStep` and `MaxReleaseStep` become 1, so PL1 moves one entry every 5 seconds. A sensor that already lowers PL1 for the zone is updated in its own units and keeps the distance of its earlier threshold; a missing one is added with an earlier threshold 5 C below the limit. Other sensors bound to the same device are listed because they now move through the new entries.
+- Otherwise it only caps existing PowerCap state tables and related PID power allocations at PL1 MAX.
+
+Devices without PowerCap cooling devices, including Ruby's fan-only JSON, receive no tuned JSON. When the result needs no change, the result panel says why and **Review Tuned JSON** opens the device's JSON as it is. Download is available without applying. Auto Tune controls are hidden in Geekbench mode.
 
 Fan control is represented through thermal HAL cooling-device votes such as `CdevRequest`, `BindedCdevInfo`, and `LimitInfo`; these values are cooling-device states, not direct fan RPM values. The actual fan behavior depends on the device's thermal driver and `WritePath` mapping.
 
@@ -229,6 +250,6 @@ TPTS/
     ├── AdbWinApi.dll
     ├── AdbWinUsbApi.dll
         ├── tpts_backend.exe                 # Windows backend
-        ├── tpts_backend_linux_amd64         # Linux backend
-        └── tpts_backend_android_arm64       # Android backend
+        ├── tpts_backend_linux_amd64         # Linux backend; also the device backend on x86_64 Android
+        └── tpts_backend_android_arm64       # Device backend on arm64 Android
 ```

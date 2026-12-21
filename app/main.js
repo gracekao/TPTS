@@ -5,7 +5,40 @@ const wsHost = window.location.host || '127.0.0.1:8080';
 const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
 const socket = new WebSocket(`${wsProtocol}://${wsHost}/ws`);
 // Must match tptsVersion in proxy/main.go.
-const TPTS_APP_VERSION = '2026.12.03-2';
+const TPTS_APP_VERSION = '2026.12.21-2';
+document.getElementById('update-version').textContent = `v${TPTS_APP_VERSION}`;
+async function checkForUpdates() {
+    const button = document.getElementById('update-check-button');
+    const status = document.getElementById('update-status');
+    const download = document.getElementById('update-download');
+    button.disabled = true;
+    download.hidden = true;
+    status.textContent = 'Checking GitHub main ZIP...';
+    try {
+        if (window.location.protocol === 'file:') throw new Error('Open the dashboard from the TPTS backend to check for updates.');
+        const response = await fetch('/api/update-check', {
+            method: 'POST',
+            headers: { 'X-TPTS-Update-Check': '1' },
+            cache: 'no-store'
+        });
+        if (response.status === 404) throw new Error('Restart TPTS with the updated backend to use this feature.');
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (data.differentCount > 0) {
+            status.textContent = `${data.differentCount} main file(s) differ or are missing. Local edits may also cause differences.`;
+            status.title = data.examples.join('\n');
+            download.hidden = false;
+        } else {
+            status.textContent = 'Current main files match. Extra local files are not checked.';
+            status.title = '';
+        }
+    } catch (error) {
+        status.textContent = `Update check failed: ${error.message}`;
+        status.title = '';
+    } finally {
+        button.disabled = false;
+    }
+}
 let backendVersionChecked = false;
 // Per-second sampler output; kept out of the System Log during stress tests.
 const TELEMETRY_STREAM_LINE = /^(TPTS_SAMPLE|TPTS_THERMAL_ZONE|RAPL_SAMPLE|CPU_LIMIT_SAMPLE)/;
@@ -21,6 +54,7 @@ let pipelineAwaitingStart = false;
 let connectedDeviceTarget = '';
 let pendingDeviceConnect = null;
 let connectionTimeout = null;
+let connectionAttemptTarget = '';
 let monitorTimer = null;   
 let monitoringElapsedTimer = null;
 let monitoringStartedAt = null;
@@ -123,8 +157,32 @@ let fanHoldAdoptionDone = false;
 let thermalJsonPreviewOnly = false;
 let autoTuneDryRun = null;
 let autoTuneResult = null;
-// Multi-run Auto Tune: { runs, completed: [], startingPl1, ... }; autoTuneDryRun is the run in progress.
+let autoTuneReport = null;
+// Auto Tune flow in progress: { phases, phaseIndex, pl1Min, pl1Max, ... }; autoTuneDryRun is its workload step in progress.
+// A run owned by the Android backend is tracked as { localManaged: true }.
 let autoTuneSession = null;
+let localAutoTuneStatus = null;
+let localAutoTuneStatusPollTimer = null;
+let deviceAutoTuneStatusTarget = '';
+let deviceAutoTuneStatusTimeout = null;
+// Connecting holds the sampler back until the device runtime has had time to be pushed.
+let liveMonitorEarliestStart = 0;
+let pendingAutoTuneStayAwake = null;
+let autoTuneStayAwakeRequestCounter = 0;
+// Fixed Auto Tune plan. PL1 only steps down, and only while a limit is reached.
+const AUTO_TUNE_PLAN = {
+    workloadSeconds: 1800,
+    cooldownSeconds: 900,
+    stableWindowSeconds: 300,
+    stepWatts: 0.25,
+    searchStepSeconds: 3,
+    profileStepSeconds: 5,
+    // Stable power this close to the PL1 in effect means PL1 was the limiter, so that PL1 is PL1 MAX.
+    pl1MatchWatts: 0.5,
+    geekbench: { cpu: 'all', gpu: 'OpenCL' }
+};
+const AUTO_TUNE_BASELINE_PATH = '/data/local/tmp/tpts_geekbench_baseline.json';
+const AUTO_TUNE_STEP_LABELS = { baseline: 'Baseline Geekbench', search: 'Find PL1 MAX', compare: 'Geekbench at PL1 MAX', profile: 'Throttle profile' };
 let thermalTuneSamples = [];
 let thermalTuneFirstSampleAt = null;
 let thermalTunePeaks = {};
@@ -132,7 +190,6 @@ let thermalTuneLatest = {};
 let thermalTuneTrigger = null;
 let thermalTuneTriggered = false;
 let thermalTuneAverages = {};
-let thermalTuneStableSince = null;
 let thermalTuneLastAdjustmentAt = null;
 // Current (or most recent) Geekbench run and completed runs of this session, newest first.
 let geekbenchRun = null;
@@ -216,7 +273,7 @@ function copyLog(btn) {
     }
 }
 
-function switchSidebarTab(tabName) {
+function switchSidebarTab(tabName, syncTuning = true) {
     document.querySelectorAll('[data-sidebar-tab]').forEach((button) => {
         const active = button.dataset.sidebarTab === tabName;
         button.classList.toggle('active', active);
@@ -225,7 +282,7 @@ function switchSidebarTab(tabName) {
     document.querySelectorAll('.sidebar-tab-content').forEach((content) => {
         content.hidden = content.id !== `sidebar-${tabName}`;
     });
-    if ((tabName === 'tuning' || tabName === 'autotune') && isDeviceConnected) {
+    if (syncTuning && !isPipelineRunning && (tabName === 'tuning' || tabName === 'autotune') && isDeviceConnected) {
         clearTuningUserEditedFlags();
         requestTuningDefaults(true);
     }
@@ -242,21 +299,23 @@ function syncAutoTuneStartHint() {
     const inputPl1 = Number(document.getElementById('tune-pl1')?.value);
     const effectivePl1 = getAutoTuneStartingPl1();
     hintEl.innerText = Number.isFinite(effectivePl1) && effectivePl1 > 0 ? `${formatPowerWatts(effectivePl1)} W` : '-- W';
-    hintEl.title = Number.isFinite(inputPl1) && Number.isFinite(effectivePl1) && effectivePl1 < inputPl1 - 0.001
-        ? `Using effective Now ${formatPowerWatts(effectivePl1)} W instead of the ${formatPowerWatts(inputPl1)} W Manual Tune input.`
-        : 'Using the Manual Tune PL1 input; the current effective Now value is not lower.';
+    hintEl.title = !Number.isFinite(inputPl1) || !Number.isFinite(effectivePl1) || Math.abs(effectivePl1 - inputPl1) < 0.001
+        ? 'Using the Manual Tune PL1 input.'
+        : `Using ${formatPowerWatts(effectivePl1)} W instead of the ${formatPowerWatts(inputPl1)} W Manual Tune input: the lower of input and effective Now, but not below the system PL1.`;
 }
 
 function getAutoTuneStartingPl1() {
     const inputPl1 = Number(document.getElementById('tune-pl1')?.value);
     if (!Number.isFinite(inputPl1) || inputPl1 <= 0) return null;
+    // The system PL1 is Auto Tune's PL1 MIN, so it never starts below it.
+    const atLeastSystemPl1 = (value) => Number.isFinite(tuningDefaults.pl1) ? Math.max(value, tuningDefaults.pl1) : value;
     const telemetryFresh = latestTelemetryAt > 0 && Date.now() - latestTelemetryAt <= 5000;
-    if (!telemetryFresh || !Number.isFinite(latestPl1) || latestPl1 <= 0) return inputPl1;
+    if (!telemetryFresh || !Number.isFinite(latestPl1) || latestPl1 <= 0) return atLeastSystemPl1(inputPl1);
     const step = powerLimitStep();
     const effectiveNow = Number.isFinite(step) && step > 0
         ? Math.round(latestPl1 / step) * step
         : latestPl1;
-    return Math.min(inputPl1, effectiveNow);
+    return atLeastSystemPl1(Math.min(inputPl1, effectiveNow));
 }
 
 function renderPowerLimitDefaultsHint() {
@@ -270,11 +329,13 @@ function syncConnectionUi() {
     document.querySelectorAll('[data-requires-connection]:not(.sidebar-tab-content)').forEach((element) => {
         element.hidden = !isDeviceConnected;
     });
-    if (isDeviceConnected) {
-        switchSidebarTab('live');
-    } else {
-        document.querySelectorAll('.sidebar-tab-content').forEach((content) => { content.hidden = true; });
+    const tabContents = document.querySelectorAll('.sidebar-tab-content');
+    if (!isDeviceConnected) {
+        tabContents.forEach((content) => { content.hidden = true; });
+        return;
     }
+    const hasVisibleTab = [...tabContents].some((content) => !content.hidden);
+    if (!hasVisibleTab) switchSidebarTab('live');
     const note = document.getElementById('connection-ready-note');
     if (note) note.hidden = isDeviceConnected;
 }
@@ -308,7 +369,7 @@ function captureTelemetryExportSelection() {
 
 function exportTelemetryLog() {
     if (telemetryLog.length === 0) {
-        alert('No telemetry data available to export yet. Start Monitoring first.');
+        alert('Start Monitoring to collect data first.');
         return;
     }
     const selectedMetrics = telemetryExportSelection ? telemetryExportSelection.slice() : captureTelemetryExportSelection();
@@ -681,7 +742,10 @@ function parseMsrUnits(rawLog) {
     const targetMatch = rawLog.match(/MSR_1A2:\s*(0x[0-9a-fA-F]+)/i);
     if (targetMatch) {
         const tjMax = Number((BigInt(targetMatch[1]) >> 16n) & 0xFFn);
-        if (tjMax > 0) msrTjMaxC = tjMax;
+        if (tjMax > 0 && tjMax !== msrTjMaxC) {
+            msrTjMaxC = tjMax;
+            applyAutoTuneLimitDefaults();
+        }
     }
 }
 
@@ -813,9 +877,9 @@ function getCurrentTarget() {
 }
 
 function loadThermalJsonConfig(showEditor = true) {
-    if (!isDeviceConnected) return alert('Connect device first!');
+    if (!isDeviceConnected) return alert('Connect a device first.');
     const target = getCurrentTarget();
-    if (!target) return alert('Please enter IP or local');
+    if (!target) return alert('Enter a device IP or local.');
     if (showEditor) showThermalJsonWorkspace();
     setThermalJsonStatus('Loading thermal_info_config.json from device...');
     sendBackendCommand(['THERMAL_JSON_LOAD', target]);
@@ -918,16 +982,16 @@ function describeJsonParseError(text, error) {
 }
 
 function applyThermalJsonConfig() {
-    if (!isDeviceConnected) return alert('Connect device first!');
-    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish.');
-    if (thermalJsonPreviewOnly) return alert('This is a HAL overlay preview, not a complete device JSON. Load the full device JSON before saving.');
+    if (!isDeviceConnected) return alert('Connect a device first.');
+    if (fanHoldBusy()) return alert('Wait for the fan operation to finish.');
+    if (thermalJsonPreviewOnly) return alert('Load the full device JSON before saving.');
     const editor = document.getElementById('thermal-json-editor');
     const pathEl = document.getElementById('thermal-json-path');
     const target = getCurrentTarget();
     const path = pathEl ? pathEl.value.trim() : thermalJsonPath;
-    if (!target) return alert('Please enter IP or local');
-    if (!editor || !editor.value.trim()) return alert('Load or paste thermal JSON first.');
-    if (!path || path === 'Not loaded') return alert('Load the target file path from device first.');
+    if (!target) return alert('Enter a device IP or local.');
+    if (!editor || !editor.value.trim()) return alert('Load or paste JSON first.');
+    if (!path || path === 'Not loaded') return alert('Load the target file first.');
     if (!validateThermalJsonEditor(false)) return;
     let config;
     try { config = removeTemporaryHalFanFloors(parseThermalJsonText(editor.value).value); }
@@ -940,13 +1004,13 @@ function applyThermalJsonConfig() {
 }
 
 function restoreThermalJsonDefault() {
-    if (!isDeviceConnected) return alert('Connect device first!');
-    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish.');
+    if (!isDeviceConnected) return alert('Connect a device first.');
+    if (fanHoldBusy()) return alert('Wait for the fan operation to finish.');
     const target = getCurrentTarget();
     const pathEl = document.getElementById('thermal-json-path');
     const path = pathEl ? pathEl.value.trim() : thermalJsonPath;
-    if (!target) return alert('Please enter IP or local');
-    if (!path || path === 'Not loaded') return alert('Load the target file path from device first.');
+    if (!target) return alert('Enter a device IP or local.');
+    if (!path || path === 'Not loaded') return alert('Load the target file first.');
     dropHalFanHold('Restoring the default Thermal HAL JSON');
     showThermalJsonWorkspace();
     setThermalJsonStatus('Restoring default thermal JSON and restarting thermal HAL...');
@@ -990,6 +1054,7 @@ function processThermalJsonBackendOutput(rawLog) {
                 const clean = removeTemporaryHalFanFloors(result.value);
                 editor.value = JSON.stringify(clean, null, 2);
                 thermalJsonLoadedText = JSON.stringify(clean);
+                applyThermalJsonLimitDefaults(clean);
                 if (!fanHoldAdoptionDone) loadedHalFanHold = heldTargets.length ? { targets: heldTargets, config: deviceHold } : null;
                 adoptDeviceFanHold();
             } catch (error) {
@@ -1135,7 +1200,7 @@ function requestTuningDefaults(force = false) {
     if (!ipInput) return;
     const target = normalizeTarget(ipInput.value);
     if (!target) return;
-    const command = "su 0 sh -c 'v610=$(/data/local/tmp/iotools rdmsr 0 0x610 2>/dev/null); [ -z \"$v610\" ] && v610=$(/data/local/tmp/iotools rdmsr 0x610 2>/dev/null); v601=$(/data/local/tmp/iotools rdmsr 0 0x601 2>/dev/null); [ -z \"$v601\" ] && v601=$(/data/local/tmp/iotools rdmsr 0x601 2>/dev/null); defaults=/data/local/tmp/tpts_power_limit_defaults; created=0; case \"$v610\" in 0x[0-9A-Fa-f]*) valid610=1;; *) valid610=0;; esac; case \"$v601\" in 0x[0-9A-Fa-f]*) valid601=1;; *) valid601=0;; esac; if [ \"$valid610\" = 1 ] && [ \"$valid601\" = 1 ] && { [ ! -s \"$defaults\" ] || ! grep -q \"^MSR_610=0x[0-9A-Fa-f]\" \"$defaults\" || ! grep -q \"^MSR_601=0x[0-9A-Fa-f]\" \"$defaults\"; }; then printf \"MSR_610=%s\\nMSR_601=%s\\n\" \"$v610\" \"$v601\" > \"$defaults\"; created=1; fi; d610=$(sed -n \"s/^MSR_610=//p\" \"$defaults\" | head -n 1); d601=$(sed -n \"s/^MSR_601=//p\" \"$defaults\" | head -n 1); M=/sys/class/powercap/intel-rapl-mmio:0; m0=$(cat $M/constraint_0_power_limit_uw 2>/dev/null); m1=$(cat $M/constraint_1_power_limit_uw 2>/dev/null); m2=$(cat $M/constraint_2_power_limit_uw 2>/dev/null); if [ -n \"$m0\" ] && [ -s \"$defaults\" ] && ! grep -q \"^MMIO_PL1=\" \"$defaults\"; then printf \"MMIO_PL1=%s\\nMMIO_PL2=%s\\nMMIO_PL4=%s\\n\" \"$m0\" \"${m1:-NA}\" \"${m2:-NA}\" >> \"$defaults\"; fi; dm0=$(sed -n \"s/^MMIO_PL1=//p\" \"$defaults\" | head -n 1); dm1=$(sed -n \"s/^MMIO_PL2=//p\" \"$defaults\" | head -n 1); dm2=$(sed -n \"s/^MMIO_PL4=//p\" \"$defaults\" | head -n 1); echo TPTS_TUNING_SYNC_BEGIN; echo MSR_606: $(/data/local/tmp/iotools rdmsr 0 0x606 2>/dev/null); echo MSR_1A2: $(/data/local/tmp/iotools rdmsr 0 0x1A2 2>/dev/null); echo MSR_610: ${v610:-NA}; echo MSR_601: ${v601:-NA}; echo TPTS_DEFAULT_610: ${d610:-NA}; echo TPTS_DEFAULT_601: ${d601:-NA}; echo TPTS_DEFAULTS_CREATED: $created; echo MMIO_PL_UW: ${m0:-NA}/${m1:-NA}/${m2:-NA}; echo TPTS_DEFAULT_MMIO: ${dm0:-NA}/${dm1:-NA}/${dm2:-NA}; echo TPTS_TUNING_SYNC_END'";
+    const command = "su 0 sh -c 'v610=$(/data/local/tmp/iotools rdmsr 0 0x610 2>/dev/null); [ -z \"$v610\" ] && v610=$(/data/local/tmp/iotools rdmsr 0x610 2>/dev/null); v601=$(/data/local/tmp/iotools rdmsr 0 0x601 2>/dev/null); [ -z \"$v601\" ] && v601=$(/data/local/tmp/iotools rdmsr 0x601 2>/dev/null); defaults=/data/local/tmp/tpts_power_limit_defaults; created=0; case \"$v610\" in 0x[0-9A-Fa-f]*) valid610=1;; *) valid610=0;; esac; case \"$v601\" in 0x[0-9A-Fa-f]*) valid601=1;; *) valid601=0;; esac; if [ \"$valid610\" = 1 ] && [ \"$valid601\" = 1 ] && { [ ! -s \"$defaults\" ] || ! grep -q \"^MSR_610=0x[0-9A-Fa-f]\" \"$defaults\" || ! grep -q \"^MSR_601=0x[0-9A-Fa-f]\" \"$defaults\"; }; then printf \"MSR_610=%s\\nMSR_601=%s\\n\" \"$v610\" \"$v601\" > \"$defaults\"; created=1; fi; d610=$(sed -n \"s/^MSR_610=//p\" \"$defaults\" | head -n 1); d601=$(sed -n \"s/^MSR_601=//p\" \"$defaults\" | head -n 1); M=/sys/class/powercap/intel-rapl-mmio:0; m0=$(cat $M/constraint_0_power_limit_uw 2>/dev/null); m1=$(cat $M/constraint_1_power_limit_uw 2>/dev/null); m2=$(cat $M/constraint_2_power_limit_uw 2>/dev/null); if [ -n \"$m0\" ] && [ -s \"$defaults\" ] && ! grep -q \"^MMIO_PL1=\" \"$defaults\"; then printf \"MMIO_PL1=%s\\nMMIO_PL2=%s\\nMMIO_PL4=%s\\n\" \"$m0\" \"${m1:-NA}\" \"${m2:-NA}\" >> \"$defaults\"; fi; dm0=$(sed -n \"s/^MMIO_PL1=//p\" \"$defaults\" | head -n 1); dm1=$(sed -n \"s/^MMIO_PL2=//p\" \"$defaults\" | head -n 1); dm2=$(sed -n \"s/^MMIO_PL4=//p\" \"$defaults\" | head -n 1); echo TPTS_TUNING_SYNC_BEGIN; echo MSR_606: $(/data/local/tmp/iotools rdmsr 0 0x606 2>/dev/null); echo MSR_1A2: $(/data/local/tmp/iotools rdmsr 0 0x1A2 2>/dev/null); echo MSR_610: ${v610:-NA}; echo MSR_601: ${v601:-NA}; echo TPTS_DEFAULT_610: ${d610:-NA}; echo TPTS_DEFAULT_601: ${d601:-NA}; echo TPTS_DEFAULTS_CREATED: $created; echo MMIO_PL_UW: ${m0:-NA}/${m1:-NA}/${m2:-NA}; echo TPTS_DEFAULT_MMIO: ${dm0:-NA}/${dm1:-NA}/${dm2:-NA}; for z in /sys/class/thermal/thermal_zone*; do t=$(cat $z/type 2>/dev/null); case \"$t\" in TSR*) ;; *) continue;; esac; for p in $z/trip_point_*_type; do [ -e $p ] && echo TPTS_ZONE_TRIP: $t:$(cat $p 2>/dev/null):$(cat ${p%_type}_temp 2>/dev/null); done; done; echo TPTS_TUNING_SYNC_END'";
     if (isLocalTarget(target)) {
         sendAdb(['shell', command]);
     } else {
@@ -1166,6 +1231,10 @@ function resetTuningDefaultSyncState() {
         const el = document.getElementById(id);
         if (el) delete el.dataset.userEdited;
     });
+    // Another device has its own limits; the defaults fall back until it reports them.
+    msrTjMaxC = null;
+    deviceZoneTrips = {};
+    applyAutoTuneLimitDefaults();
 }
 
 function renderFanControlInputs() {
@@ -1320,11 +1389,11 @@ function ecFanSetCommands(targets) {
 }
 
 function setFanHold() {
-    if (!isDeviceConnected) return alert('Connect device first!');
-    if (isPipelineRunning) return alert('Stop the running test before changing the fan.');
-    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish.');
+    if (!isDeviceConnected) return alert('Connect a device first.');
+    if (isPipelineRunning) return alert('Stop the test before changing the fan.');
+    if (fanHoldBusy()) return alert('Wait for the fan operation to finish.');
     const governor = fanGovernor();
-    if (governor === 'none') return alert('No fan that TPTS can set was detected on this device.');
+    if (governor === 'none') return alert('No controllable fan detected.');
     // Only a verified value is a fallback; an unverified one is replaced.
     const previous = fanHold?.status === 'kept' ? fanHold : fanHold?.previous || null;
     if (governor === 'thermal-hal') {
@@ -1332,12 +1401,12 @@ function setFanHold() {
         for (const device of halFanDevices) {
             const input = document.querySelector(`#fan-rpm-rows input[data-hal-cdev="${device.name}"]`);
             const target = halFanTargetFromDuty(device, parseFloat(input?.value));
-            if (!target || target.state < 1) return alert(`Set ${device.name} duty between ${halFanStepPercent(device)} and 100 %.`);
+            if (!target || target.state < 1) return alert(`${device.name}: set duty from ${halFanStepPercent(device)} to 100%.`);
             targets.push({ name: device.name, state: target.state });
         }
         if (!thermalJsonPath || !thermalJsonLoadedText) {
             sendBackendCommand(['THERMAL_JSON_LOAD', connectedDeviceTarget]);
-            return alert('Reading the Thermal HAL JSON from the device. Press Set Fan again in a few seconds.');
+            return alert('Loading fan settings. Try again shortly.');
         }
         let config = JSON.parse(thermalJsonLoadedText);
         try { targets.forEach((target) => { config = buildHalFanHoldConfig(config, target.name, target.state); }); }
@@ -1350,10 +1419,10 @@ function setFanHold() {
     } else {
         const targets = [];
         for (const input of document.querySelectorAll('#fan-rpm-rows input[data-fan-idx]')) {
-            if (!/^[1-9]\d*$/.test(input.value.trim())) return alert('Fan RPM must be a positive whole number.');
+            if (!/^[1-9]\d*$/.test(input.value.trim())) return alert('Enter a whole-number RPM above 0.');
             targets.push({ index: Number(input.dataset.fanIdx), rpm: Number(input.value.trim()) });
         }
-        if (!targets.length) return alert('No fan was detected. Wait for the fan reading to appear.');
+        if (!targets.length) return alert('No fan detected yet.');
         fanHold = { governor, targets, status: 'pending', previous };
         sendEcFanCommands(ecFanSetCommands(targets));
         appendConsole(`[Fan] Set ${fanHoldText(fanHold)} with ectool. The EC no longer adjusts the fan by temperature until Back to Automatic.`);
@@ -1363,9 +1432,9 @@ function setFanHold() {
 }
 
 function releaseFanHold() {
-    if (!isDeviceConnected) return alert('Connect device first!');
-    if (isPipelineRunning) return alert('Stop the running test before changing the fan.');
-    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish.');
+    if (!isDeviceConnected) return alert('Connect a device first.');
+    if (isPipelineRunning) return alert('Stop the test before changing the fan.');
+    if (fanHoldBusy()) return alert('Wait for the fan operation to finish.');
     const governor = fanHold?.governor || fanGovernor();
     if (governor === 'thermal-hal') {
         if (!fanHold) return appendConsole('[Fan] The Thermal HAL already controls the fan automatically.');
@@ -1485,13 +1554,29 @@ function requestDeviceProfile(target) {
     }
 }
 
+function markDeviceConnected(target) {
+    if (isDeviceConnected && connectedDeviceTarget === target) return false;
+    isDeviceConnected = true;
+    connectedDeviceTarget = target;
+    connectionAttemptTarget = '';
+    return true;
+}
+
 function connectDevice() {
-    if (fanHoldBusy()) return alert('Wait for the fan or Thermal HAL operation in progress to finish before changing devices.');
+    if (fanHoldBusy()) return alert('Wait for the fan operation to finish before switching devices.');
     let ipEl = document.getElementById('ip');
     if (!ipEl) return;
     const ip = normalizeTarget(ipEl.value);
-    if (!ip) return alert("Please enter IP or local");
+    if (!ip) return alert('Enter a device IP or local.');
     ipEl.value = ip;
+    if (isDeviceConnected && connectedDeviceTarget === ip) {
+        alert('Already connected to this device.');
+        return;
+    }
+    if (connectionAttemptTarget || pendingDeviceConnect) {
+        appendConsole(`[TPTS] Connection to ${connectionAttemptTarget || pendingDeviceConnect.ip} is already in progress.`);
+        return;
+    }
     const previousTarget = connectedDeviceTarget;
     resetLiveDeviceState();
 
@@ -1508,6 +1593,7 @@ function connectDevice() {
 
 function beginDeviceConnection(ip, previousTarget = '') {
     connectedDeviceTarget = '';
+    connectionAttemptTarget = ip;
     
     const consoleBox = document.getElementById('console');
     consoleBox.innerText = `[TPTS] [1/2] Resetting ADB interface. Disconnecting ${ip}...\n`;
@@ -1515,6 +1601,7 @@ function beginDeviceConnection(ip, previousTarget = '') {
     if (connectionTimeout !== null) clearTimeout(connectionTimeout);
     connectionTimeout = setTimeout(() => {
         connectionTimeout = null;
+        if (connectionAttemptTarget === ip) connectionAttemptTarget = '';
         if (isDeviceConnected) return;
         const statusEl = document.getElementById('link-status');
         if (statusEl) {
@@ -1545,6 +1632,20 @@ function beginDeviceConnection(ip, previousTarget = '') {
 }
 
 function resetLiveDeviceState() {
+    if (localAutoTuneStatusPollTimer !== null) clearInterval(localAutoTuneStatusPollTimer);
+    localAutoTuneStatusPollTimer = null;
+    localAutoTuneStatus = null;
+    if (pendingAutoTuneStayAwake) {
+        clearTimeout(pendingAutoTuneStayAwake.timeout);
+        if (pendingAutoTuneStayAwake.button) {
+            pendingAutoTuneStayAwake.button.disabled = false;
+            pendingAutoTuneStayAwake.button.innerText = 'Start Auto Tune';
+        }
+        pendingAutoTuneStayAwake = null;
+    }
+    if (deviceAutoTuneStatusTimeout !== null) clearTimeout(deviceAutoTuneStatusTimeout);
+    deviceAutoTuneStatusTimeout = null;
+    deviceAutoTuneStatusTarget = '';
     if (pendingVerifyNetworkCheck) clearTimeout(pendingVerifyNetworkCheck.timer);
     pendingVerifyNetworkCheck = null;
     if (pendingVerifyStart) clearTimeout(pendingVerifyStart.timer);
@@ -1664,7 +1765,7 @@ function resetLiveDeviceState() {
 }
 
 function applyPowerLimits() {
-    if (!isDeviceConnected) return alert("Connect device first!");
+    if (!isDeviceConnected) return alert('Connect a device first.');
 
     const target = normalizeTarget(document.getElementById('ip') ? document.getElementById('ip').value : '');
     const pl1Input = document.getElementById('tune-pl1');
@@ -1676,13 +1777,13 @@ function applyPowerLimits() {
     const pl2 = parseFloat(pl2Input.value);
 
     if ([pl1, pl2].some((v) => Number.isNaN(v) || v <= 0)) {
-        alert("PL1/PL2 must be positive numbers.");
+        alert('PL1 and PL2 must be above 0.');
         return;
     }
 
     const unit = msrPowerUnitWatts;
     if (!unit) {
-        alert('Cannot read the RAPL power unit (MSR 0x606) yet. Wait for tuning values to sync.');
+        alert('Power units not ready. Wait for device sync.');
         return;
     }
     const pl1Raw = Math.round(pl1 / unit) & 0x7FFF;
@@ -1691,7 +1792,7 @@ function applyPowerLimits() {
     const v610El = document.getElementById('v610');
     const base610Text = v610El ? v610El.innerText.trim() : currentPowerLimitRegister;
     if (!/^0x[0-9a-fA-F]+$/.test(base610Text)) {
-        alert("Cannot read current MSR 0x610. Open Tuning tab after connection to sync defaults first.");
+        alert('MSR 0x610 is not ready. Reconnect or open Manual Tune.');
         return;
     }
 
@@ -1740,7 +1841,7 @@ function applyPowerLimits() {
 function resetPowerLimitsToSystemDefault() {
     const { msr610 } = tuningDefaultRegisters;
     if (!msr610) {
-        alert('System default power limits are not available yet. Wait for tuning values to sync.');
+        alert('Power defaults not ready. Wait for device sync.');
         return;
     }
     const target = normalizeTarget(document.getElementById('ip') ? document.getElementById('ip').value : '');
@@ -1955,6 +2056,8 @@ function buildVerifyReport(run, aborted) {
 }
 
 function renderVerifyResult(run, report, aborted) {
+    const reportButton = document.getElementById('auto-tune-report');
+    if (reportButton) reportButton.hidden = true;
     const resultEl = document.getElementById('auto-tune-result');
     const summaryEl = document.getElementById('auto-tune-summary');
     const stateEl = document.getElementById('auto-tune-result-state');
@@ -2121,7 +2224,7 @@ function continueApplyAndVerify(duration, workloads) {
 }
 
 function applyAndVerify() {
-    if (!isDeviceConnected) return alert('Connect device first!');
+    if (!isDeviceConnected) return alert('Connect a device first.');
     if (pendingVerifyNetworkCheck) {
         clearTimeout(pendingVerifyNetworkCheck.timer);
         pendingVerifyNetworkCheck = null;
@@ -2152,18 +2255,18 @@ function applyAndVerify() {
         if (!fanFloorRestoring) unlockVerifyPreparationControls();
         return;
     }
-    if (fanFloorRestoring || fanHoldOp) return alert('Wait for the fan operation in progress to finish.');
+    if (fanFloorRestoring || fanHoldOp) return alert('Wait for the fan operation to finish.');
     if (isPipelineRunning) {
         if (verifyRun?.source === 'verify') return startThermalPipeline();
-        return alert('A test is already running. Stop it on the Stress page first.');
+        return alert('Stop the current test first.');
     }
-    if (thermalJsonLoading || thermalJsonApplying) return alert('Wait for the Thermal HAL configuration operation to finish.');
+    if (thermalJsonLoading || thermalJsonApplying) return alert('Wait for the Thermal JSON operation to finish.');
     if (!latestTelemetryAt || Date.now() - latestTelemetryAt > 5000) {
         startLiveTelemetryLoop();
-        return alert('Waiting for live telemetry. Please start Verify again when live data is available.');
+        return alert('Waiting for live data. Try Verify again shortly.');
     }
     const duration = Number(document.getElementById('verify-duration')?.value);
-    if (!Number.isInteger(duration) || duration < 30 || duration > 3600) return alert('Verify duration must be between 30 and 3600 seconds.');
+    if (!Number.isInteger(duration) || duration < 30 || duration > 3600) return alert('Duration must be 30–3600 s.');
     const verifyEl = document.getElementById('verify-status');
     const target = connectedDeviceTarget;
     const button = document.getElementById('verify-start-button');
@@ -2225,6 +2328,12 @@ function lockGlobalUiForPipeline(verifyOnly = false) {
         btn.disabled = true; btn.style.opacity = "0.4"; btn.style.cursor = "not-allowed";
     });
     document.querySelectorAll('input, select').forEach(el => { el.disabled = true; el.style.opacity = "0.4"; });
+
+    if (!verifyOnly) {
+        document.querySelectorAll('[data-sidebar-tab="live"], [data-sidebar-tab="autotune"], #live-metric-options input[data-metric]').forEach(el => {
+            el.disabled = false; el.style.opacity = "1.0"; el.style.cursor = "pointer";
+        });
+    }
 
     const runBtn = document.querySelector('button[onclick="startThermalPipeline()"]');
     if (runBtn && !verifyOnly && !autoTuneSession) {
@@ -2393,6 +2502,7 @@ function setGeekbenchPackageStatus(state, message) {
     statusEl.innerText = message;
     statusEl.style.color = state === 'error' ? '#ff6672' : state === 'ready' ? '#7dd3a7' : '';
     statusEl.hidden = !isGeekbenchMode();
+    continueAutoTuneSetup();
 }
 
 function requestGeekbenchPackage() {
@@ -2636,7 +2746,7 @@ function processGeekbenchOutput(rawLog) {
 }
 
 function exportGeekbenchResults() {
-    if (!geekbenchHistory.length) return alert('No Geekbench results available yet.');
+    if (!geekbenchHistory.length) return alert('No Geekbench results yet.');
     const payload = geekbenchHistory.map((run) => ({
         startedAt: new Date(run.startedAt).toISOString(),
         finishedAt: run.finishedAt ? new Date(run.finishedAt).toISOString() : null,
@@ -2656,33 +2766,8 @@ function exportGeekbenchResults() {
     URL.revokeObjectURL(url);
 }
 
-function startThermalPipeline(options = {}) {
-    if (!isDeviceConnected) return alert("Connect device first!");
-    
-    if (isPipelineRunning) {
-        sendAdb(['STOP_PIPELINE']);
-        stopPipelineCountdown();
-        finishGeekbenchRun(true);
-        finishVerifyRun(true);
-        stopAutoTuneSession(true);
-        restoreAllUiToIdle();
-        return;
-    }
-
-    const workloads = options.workloads || getSelectedWorkloads();
-    if (workloads.length === 0) {
-        return alert("Select at least one stress workload.");
-    }
-    const geekbenchMode = workloads.includes('geekbench');
-    const geekbench = getGeekbenchSelection();
-    if (geekbenchMode && geekbench.cpu === 'off' && geekbench.gpu === 'off') {
-        return alert('Select a Geekbench CPU or GPU benchmark.');
-    }
-    if (geekbenchMode && geekbenchPackageState !== 'ready') {
-        return alert('Wait until the Geekbench package is ready before starting the test.');
-    }
-
-    // The live sampler keeps running through the test; charts continue only if monitoring was on.
+// Locks the UI and starts charting for a test. The live sampler keeps running; charts continue afterwards only if monitoring was on.
+function beginPipelineUi(verifyOnly = false) {
     wasMonitoringBeforePipeline = chartingActive || chartingStartPending;
     chartingStartPending = false;
     latestIaPower = null;
@@ -2693,7 +2778,7 @@ function startThermalPipeline(options = {}) {
         if (element) element.innerText = '-- W';
     }
 
-    lockGlobalUiForPipeline(options.source === 'verify');
+    lockGlobalUiForPipeline(verifyOnly);
     resetThermalTuneTracking();
     chartingActive = true;
     if (!wasMonitoringBeforePipeline) {
@@ -2711,13 +2796,42 @@ function startThermalPipeline(options = {}) {
         drawChartGrid();
         drawPowerChartGrid();
     }
+}
+
+function startThermalPipeline(options = {}) {
+    if (!isDeviceConnected) return alert('Connect a device first.');
+    
+    if (isPipelineRunning) {
+        sendAdb(['STOP_PIPELINE']);
+        stopPipelineCountdown();
+        finishGeekbenchRun(true);
+        finishVerifyRun(true);
+        stopAutoTuneSession(true);
+        restoreAllUiToIdle();
+        return;
+    }
+
+    const workloads = options.workloads || getSelectedWorkloads();
+    if (workloads.length === 0) {
+        return alert('Select a workload.');
+    }
+    const geekbenchMode = workloads.includes('geekbench');
+    const geekbench = getGeekbenchSelection();
+    if (geekbenchMode && geekbench.cpu === 'off' && geekbench.gpu === 'off') {
+        return alert('Select a CPU or GPU benchmark.');
+    }
+    if (geekbenchMode && geekbenchPackageState !== 'ready') {
+        return alert('Wait for Geekbench to finish installing.');
+    }
+
+    beginPipelineUi(options.source === 'verify');
     const durationEl = document.getElementById('duration');
     const sec = geekbenchMode ? String(GEEKBENCH_MODE_MIN_DURATION_SECONDS) : String(options.durationSeconds || (durationEl ? durationEl.value : "60"));
     const fishCountInput = document.getElementById('aquarium-fish-count');
     const fishCount = fishCountInput?.value || "30000";
-    if (workloads.includes('aquarium') && (!/^\d+$/.test(fishCount) || Number(fishCount) < 1)) {
+    if (workloads.includes('aquarium') && (!/^\d+$/.test(fishCount) || Number(fishCount) < 1 || Number(fishCount) > 30000)) {
         restoreAllUiToIdle();
-        return alert('Fish count must be a positive integer.');
+        return alert('Fish count must be 1–30,000.');
     }
     if (!geekbenchMode && !autoTuneDryRun) {
         beginVerifyRun(workloads, Number(sec), options.source || 'stress');
@@ -2805,6 +2919,120 @@ const HAL_FAN_HOLD_SENSOR_PREFIX = 'VIRTUAL-TPTS-FAN-FLOOR-';
 
 function thermalJsonSensors(config) {
     return Array.isArray(config.Sensors) ? config.Sensors : Object.values(config.Sensors || {});
+}
+
+// Thermal zones behind the Auto Tune limits, by the name the Thermal HAL JSON uses for them.
+const AUTO_TUNE_LIMIT_SENSORS = { soc: 'x86_pkg_temp', tsr0: 'TSR0', tsr1: 'TSR1' };
+// How far below the device's own limit the default Auto Tune limits sit.
+const AUTO_TUNE_LIMIT_MARGIN_C = 5;
+// Trip of each TSR thermal zone on the connected device, by zone type in lower-case letters and digits.
+let deviceZoneTrips = {};
+// Limits the loaded Thermal HAL JSON sets, used for a sensor the device reports no limit for.
+let thermalJsonLimits = {};
+
+// The trip a zone's firmware acts at: its lowest passive trip, or without one its lowest hot trip. Unset trips read -274 C.
+function parseDeviceZoneTrips(text) {
+    const trips = {};
+    for (const [, type, kind, milli] of text.matchAll(/TPTS_ZONE_TRIP:\s*([^:\s]+):(\w+):(-?\d+)/g)) {
+        const celsius = Number(milli) / 1000;
+        if (!['passive', 'hot'].includes(kind) || !(celsius >= 1 && celsius <= 130)) continue;
+        const zone = type.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const current = trips[zone];
+        if (!current || (kind === 'passive' && current.kind !== 'passive') || (kind === current.kind && celsius < current.celsius)) trips[zone] = { kind, celsius };
+    }
+    return trips;
+}
+
+// The highest limits Auto Tune starts from: the margin below TjMax for the SoC and below the zone's trip for TSR0/TSR1.
+function deviceLimitDefaults() {
+    const limits = {};
+    const add = (key, celsius, source) => {
+        const limit = Math.round((celsius - AUTO_TUNE_LIMIT_MARGIN_C) * 100) / 100;
+        if (limit >= 1 && limit <= 120) limits[key] = { limit, source: `${source} ${celsius} \u00b0C \u2212 ${AUTO_TUNE_LIMIT_MARGIN_C}` };
+    };
+    if (msrTjMaxC) add('soc', msrTjMaxC, 'TjMax');
+    ['tsr0', 'tsr1'].forEach((key) => {
+        const trip = deviceZoneTrips[key];
+        if (trip) add(key, trip.celsius, `${trip.kind} trip`);
+    });
+    return limits;
+}
+
+// The thermal zone a sensor reads: itself, or the one zone a chain of virtual sensors passes through.
+function thermalJsonSensorZone(config, sensor, depth = 0) {
+    if (!sensor || depth > 4) return null;
+    if (!sensor.VirtualSensor) return sensor.Name;
+    const passesThrough = Array.isArray(sensor.Combination) && sensor.Combination.length === 1
+        && (Array.isArray(sensor.Coefficient) ? sensor.Coefficient : [1]).every((value) => Number(value) === 1)
+        // Offsets are in millidegrees; within 1 C the sensor still follows its zone.
+        && Math.abs(Number(sensor.Offset) || 0) <= 1000;
+    if (!passesThrough) return null;
+    const source = thermalJsonSensors(config).find((candidate) => candidate?.Name === sensor.Combination[0]);
+    return source ? thermalJsonSensorZone(config, source, depth + 1) : sensor.Combination[0];
+}
+
+// HotThreshold in Celsius. A sensor without a Multiplier works in millidegrees (scale 1000), sometimes written as strings.
+function thermalJsonThresholds(sensor) {
+    const raw = (Array.isArray(sensor?.HotThreshold) ? sensor.HotThreshold : [])
+        .map((value) => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '') ? Number(value) : NaN));
+    const scale = raw.some((value) => value > 1000) ? 1000 : 1;
+    return { celsius: raw.map((value) => value / scale), scale };
+}
+
+// The severity a sensor's PID controls: the one PIDInfo.S_Power is set for.
+function thermalJsonPidIndex(sensor) {
+    const power = sensor?.PIDInfo?.S_Power;
+    return Array.isArray(power) ? power.findIndex((value) => typeof value === 'number' && Number.isFinite(value)) : -1;
+}
+
+// The temperature at which the Thermal HAL acts on each sensor Auto Tune limits: the target of the PID that lowers PL1,
+// or without one the first threshold of a sensor that drives no other cooling device.
+function thermalJsonLimitDefaults(config) {
+    const powerCaps = new Set((Array.isArray(config.CoolingDevices) ? config.CoolingDevices : [])
+        .filter((device) => device?.PowerCap).map((device) => device.Name));
+    const limits = {};
+    thermalJsonSensors(config).forEach((sensor) => {
+        if (!sensor || sensor.isDisabled) return;
+        const zone = `${thermalJsonSensorZone(config, sensor)}`.toLowerCase();
+        const key = Object.keys(AUTO_TUNE_LIMIT_SENSORS).find((name) => zone === AUTO_TUNE_LIMIT_SENSORS[name].toLowerCase());
+        if (!key) return;
+        const bindings = Array.isArray(sensor.BindedCdevInfo) ? sensor.BindedCdevInfo : [];
+        const lowersPl1 = bindings.some((binding) => powerCaps.has(binding?.CdevRequest));
+        // A fan curve's thresholds say when the fan speeds up, not how hot the device may get.
+        if (bindings.length && !lowersPl1) return;
+        const { celsius } = thermalJsonThresholds(sensor);
+        const pid = lowersPl1 && thermalJsonPidIndex(sensor) >= 0;
+        const limit = pid ? celsius[thermalJsonPidIndex(sensor)] : Math.min(...celsius.slice(1).filter(Number.isFinite));
+        if (!(limit >= 1 && limit <= 120)) return;
+        const current = limits[key];
+        if (!current || (pid && !current.pid) || (pid === current.pid && limit < current.limit)) limits[key] = { limit, sensor: sensor.Name, pid };
+    });
+    return limits;
+}
+
+// Fills the Auto Tune limits the user has not typed: the device's own limit less the margin, else the loaded
+// Thermal HAL JSON's threshold, else the built-in value.
+function applyAutoTuneLimitDefaults() {
+    const device = deviceLimitDefaults();
+    const used = [];
+    Object.keys(AUTO_TUNE_LIMIT_SENSORS).forEach((key) => {
+        const input = document.getElementById(`auto-tune-${key}-target`);
+        if (!input || input.dataset.userEdited === '1') return;
+        const label = key === 'soc' ? 'SoC' : key.toUpperCase();
+        const json = thermalJsonLimits[key];
+        if (device[key]) used.push(`${label} ${device[key].limit} \u00b0C (${device[key].source})`);
+        else if (json) used.push(`${label} ${json.limit} \u00b0C (Thermal HAL JSON, ${json.sensor})`);
+        input.value = device[key] ? `${device[key].limit}` : json ? `${json.limit}` : input.defaultValue;
+    });
+    const hintEl = document.getElementById('auto-tune-json-limits');
+    if (!hintEl) return;
+    hintEl.hidden = !used.length;
+    hintEl.innerText = used.length ? `Defaults: ${used.join(' \u00b7 ')}` : '';
+}
+
+function applyThermalJsonLimitDefaults(config) {
+    thermalJsonLimits = thermalJsonLimitDefaults(config);
+    applyAutoTuneLimitDefaults();
 }
 
 // Locks a Thermal HAL fan at `state`: an always-active sensor requests it, and every other binding of the fan is capped at it.
@@ -2952,47 +3180,44 @@ function resetThermalTuneTracking() {
     thermalTuneLatest = {};
     thermalTuneTrigger = null;
     thermalTuneTriggered = false;
-    thermalTuneStableSince = null;
     thermalTuneLastAdjustmentAt = null;
 }
 
-function getThermalTuneControlSettings() {
-    return {
-        stepWatts: Number(document.getElementById('auto-tune-pl1-step')?.value),
-        minimumPl1Watts: Number(document.getElementById('auto-tune-pl1-min')?.value),
-        settleSeconds: Number(document.getElementById('auto-tune-settle-seconds')?.value) || 90,
-        reductionIntervalSeconds: 15,
-        hysteresisCelsius: 2
-    };
+function applyAutoTunePower(pl1, pl2) {
+    const pl1Input = document.getElementById('tune-pl1');
+    const pl2Input = document.getElementById('tune-pl2');
+    if (!pl1Input || !pl2Input) return false;
+    pl1Input.value = formatPowerWatts(pl1);
+    pl1Input.dataset.userEdited = '1';
+    pl2Input.value = formatPowerWatts(pl2);
+    return applyPowerLimits() === true;
 }
 
 function adjustThermalTunePl1(nextPl1, reason, sources, now) {
-    const pl1Input = document.getElementById('tune-pl1');
-    const currentPl1 = Number(pl1Input?.value);
-    if (!pl1Input || !Number.isFinite(currentPl1) || Math.abs(nextPl1 - currentPl1) < 0.001) return false;
-
-    pl1Input.value = formatPowerWatts(nextPl1);
-    pl1Input.dataset.userEdited = '1';
+    const run = autoTuneDryRun;
+    if (Math.abs(nextPl1 - run.currentPl1) < 0.001 || !applyAutoTunePower(nextPl1, run.pl2)) return false;
     thermalTuneTriggered = true;
     thermalTuneLastAdjustmentAt = now;
-    thermalTuneStableSince = null;
     const adjustment = {
         reason,
-        atSeconds: Math.max(0, Math.round((now - autoTuneDryRun.startedAt) / 1000)),
-        pl1Before: currentPl1,
+        at: now,
+        atSeconds: Math.max(0, Math.round((now - run.startedAt) / 1000)),
+        pl1Before: run.currentPl1,
         pl1After: nextPl1,
         soc: sources.soc ?? null,
         fanRpm: detectedFanRpms[0] ?? null
     };
-    autoTuneDryRun.adjustments.push(adjustment);
+    run.adjustments.push(adjustment);
     thermalTuneTrigger = adjustment;
-    applyPowerLimits();
-    appendConsole(`[Auto Tune] ${reason}: PL1 ${currentPl1.toFixed(3)} W -> ${nextPl1.toFixed(3)} W.`);
+    appendConsole(`[Auto Tune] ${reason}: PL1 ${run.currentPl1.toFixed(3)} W -> ${nextPl1.toFixed(3)} W.`);
+    run.currentPl1 = nextPl1;
     return true;
 }
 
+// Runs on every sample of an Auto Tune workload step. PL1 steps down while a limit is reached and never recovers.
 function evaluateThermalTuneGuard() {
-    if (!isPipelineRunning || !autoTuneDryRun) return;
+    const run = autoTuneDryRun;
+    if (!isPipelineRunning || !run) return;
     const sources = readThermalTuneSources();
     if (!Object.keys(sources).length) return;
     const now = Date.now();
@@ -3002,52 +3227,34 @@ function evaluateThermalTuneGuard() {
     });
     if (thermalTuneFirstSampleAt === null) thermalTuneFirstSampleAt = now;
     thermalTuneSamples.push({ at: now, values: sources });
-    const windowSeconds = getThermalTuneSocWindowSeconds();
-    const cutoff = now - windowSeconds * 1000;
-    thermalTuneSamples = thermalTuneSamples.filter((sample) => sample.at >= cutoff);
-    const thresholds = getThermalTuneThresholds();
-    const control = getThermalTuneControlSettings();
-    const currentPl1 = Number(document.getElementById('tune-pl1')?.value);
-    if (!Number.isFinite(currentPl1) || !Number.isFinite(control.stepWatts) || !Number.isFinite(control.minimumPl1Watts)) return;
+    thermalTuneSamples = thermalTuneSamples.filter((sample) => sample.at >= now - run.socWindowSeconds * 1000);
     const averages = {};
     const socValues = thermalTuneSamples.map((sample) => sample.values.soc).filter(Number.isFinite);
     // Filtered samples never span the full window, so readiness is measured from the first sample.
-    const socWindowReady = thermalTuneSamples.length > 1 && (now - thermalTuneFirstSampleAt) >= windowSeconds * 1000;
+    const socWindowReady = thermalTuneSamples.length > 1 && (now - thermalTuneFirstSampleAt) >= run.socWindowSeconds * 1000;
     if (socWindowReady && socValues.length) averages.soc = average(socValues);
     if (Number.isFinite(sources.tsr0)) averages.tsr0 = sources.tsr0;
     if (Number.isFinite(sources.tsr1)) averages.tsr1 = sources.tsr1;
     thermalTuneAverages = averages;
-    const trigger = Object.entries(averages).find(([sensor, value]) => Number.isFinite(thresholds[sensor]) && value >= thresholds[sensor]);
-    const statusEl = document.getElementById('auto-tune-status');
-    const cooldownElapsed = thermalTuneLastAdjustmentAt === null || now - thermalTuneLastAdjustmentAt >= control.reductionIntervalSeconds * 1000;
+    const trigger = Object.entries(averages).find(([sensor, value]) => Number.isFinite(run.thresholds[sensor]) && value >= run.thresholds[sensor]);
     const emergency = latestTcc || latestProchot;
-    if ((trigger || emergency) && cooldownElapsed) {
+    const over = Boolean(trigger || emergency);
+    run.samples.push({ at: now, pkg: latestPackagePower, pl1: run.currentPl1, over });
+    if (over) {
         const reason = emergency
             ? (latestProchot ? 'PROCHOT protection' : 'TCC thermal throttle')
-            : `${trigger[0].toUpperCase()} ${trigger[0] === 'soc' ? `${windowSeconds}s average` : 'temperature'} reached ${thresholds[trigger[0]].toFixed(1)} C`;
-        const nextPl1 = Math.max(control.minimumPl1Watts, Math.round((currentPl1 - control.stepWatts) / powerLimitStep()) * powerLimitStep());
-        adjustThermalTunePl1(nextPl1, reason, sources, now);
-        if (statusEl) statusEl.innerText = `Auto Tune reduced PL1 after ${reason}.`;
-        return;
+            : `${trigger[0].toUpperCase()} ${trigger[0] === 'soc' ? `${run.socWindowSeconds}s average` : 'temperature'} reached ${run.thresholds[trigger[0]].toFixed(1)} C`;
+        if (run.currentPl1 <= run.floorPl1 + 0.001) {
+            // At its lowest PL1 the step keeps running; the result reports the time spent at a limit.
+            if (!run.floorNoticeShown) appendConsole(`[Auto Tune] ${reason} at ${formatPowerWatts(run.floorPl1)} W, the lowest PL1 for this step. Continuing without a reduction.`);
+            run.floorNoticeShown = true;
+        } else if (thermalTuneLastAdjustmentAt === null || now - thermalTuneLastAdjustmentAt >= run.stepSeconds * 1000) {
+            const unit = powerLimitStep();
+            adjustThermalTunePl1(Math.max(run.floorPl1, Math.round((run.currentPl1 - AUTO_TUNE_PLAN.stepWatts) / unit) * unit), reason, sources, now);
+        }
     }
-
-    const availableSensors = Object.keys(averages).filter((sensor) => Number.isFinite(thresholds[sensor]));
-    const belowRecoveryBand = availableSensors.length > 0 && availableSensors.every((sensor) => averages[sensor] <= thresholds[sensor] - control.hysteresisCelsius);
-    if (!belowRecoveryBand || emergency) {
-        thermalTuneStableSince = null;
-        return;
-    }
-    if (thermalTuneStableSince === null) thermalTuneStableSince = now;
-    const stableForMs = now - thermalTuneStableSince;
-    const startingPl1 = autoTuneDryRun.startingPl1;
-    if (stableForMs >= control.settleSeconds * 1000 && cooldownElapsed && currentPl1 < startingPl1) {
-        const nextPl1 = Math.min(startingPl1, Math.round((currentPl1 + control.stepWatts) / powerLimitStep()) * powerLimitStep());
-        adjustThermalTunePl1(nextPl1, `recovered below target for ${control.settleSeconds}s`, sources, now);
-        if (statusEl) statusEl.innerText = `Auto Tune restored PL1 one step after ${control.settleSeconds}s below the recovery band.`;
-    } else if (statusEl) {
-        const stableSeconds = Math.floor(stableForMs / 1000);
-        statusEl.innerText = `Auto Tune monitoring. SoC reference: ${windowSeconds}s average. Recovery hold: ${stableSeconds}/${control.settleSeconds}s.`;
-    }
+    const reductions = run.adjustments.length;
+    setAutoTuneStatus(`${AUTO_TUNE_STEP_LABELS[run.kind]} \u00b7 PL1 ${formatPowerWatts(run.currentPl1)} W \u00b7 ${reductions} reduction${reductions === 1 ? '' : 's'}${over ? ' \u00b7 at a limit' : ''}`);
 }
 
 function formatTuneValue(value, digits = 1, suffix = '') {
@@ -3061,25 +3268,42 @@ function escapeHtml(text) {
 const AUTO_TUNE_COOLDOWN_MIN_SECONDS = 10;
 const AUTO_TUNE_COOLDOWN_MAX_SECONDS = 120;
 
-function getAutoTuneRunCount() {
-    const runs = Number(document.getElementById('auto-tune-runs')?.value);
-    return Number.isInteger(runs) && runs >= 1 && runs <= 20 ? runs : null;
+function getAutoTuneDurationBounds(runs, durationSeconds) {
+    const cooldowns = Math.max(0, runs - 1);
+    const workloadSeconds = runs * durationSeconds;
+    return {
+        minimumSeconds: workloadSeconds + cooldowns * AUTO_TUNE_COOLDOWN_MIN_SECONDS,
+        maximumSeconds: workloadSeconds + cooldowns * AUTO_TUNE_COOLDOWN_MAX_SECONDS
+    };
+}
+
+function formatAutoTuneClock(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '--:--:--' : date.toLocaleTimeString('en-GB', { hour12: false });
+}
+
+function formatAutoTuneTimeline(startedAt, runs, durationSeconds, finishedAt = null, endLabel = 'finished') {
+    const start = new Date(startedAt).getTime();
+    if (!Number.isFinite(start)) return '';
+    if (Number.isFinite(finishedAt)) return `Started ${formatAutoTuneClock(start)} · ${endLabel} ${formatAutoTuneClock(finishedAt)}`;
+    const bounds = getAutoTuneDurationBounds(runs, durationSeconds);
+    return `Started ${formatAutoTuneClock(start)} · ETA ${formatAutoTuneClock(start + bounds.minimumSeconds * 1000)}–${formatAutoTuneClock(start + bounds.maximumSeconds * 1000)}`;
+}
+
+function estimateAutoTuneSeconds(hasBaseline) {
+    const plan = AUTO_TUNE_PLAN;
+    const geekbenchRuns = hasBaseline ? 1 : 2;
+    return 2 * plan.workloadSeconds + geekbenchRuns * estimateGeekbenchSeconds(plan.geekbench) + (geekbenchRuns + 1) * plan.cooldownSeconds;
+}
+
+function formatAutoTuneDuration(seconds) {
+    const minutes = Math.round(seconds / 60);
+    return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
 
 function renderAutoTunePlanHint() {
     const hintEl = document.getElementById('auto-tune-plan-hint');
-    if (!hintEl) return;
-    const runs = getAutoTuneRunCount();
-    const duration = Number(document.getElementById('duration')?.value);
-    const hold = Number(document.getElementById('auto-tune-settle-seconds')?.value);
-    if (!runs || !(duration > 0)) {
-        hintEl.innerText = '';
-        return;
-    }
-    // PL1 can only recover inside a run that outlasts the recovery hold.
-    const tooShort = Number.isFinite(hold) && duration <= hold;
-    hintEl.innerText = `${runs} run${runs === 1 ? '' : 's'} \u00d7 ${duration} s \u2248 ${Math.ceil(runs * duration / 60)} min, plus a cooldown between runs.${tooShort ? ` Duration is not longer than the ${hold} s recovery hold, so PL1 can only go down; set a longer Duration in step 1.` : ''}`;
-    hintEl.style.color = tooShort ? '#ffaa00' : '';
+    if (hintEl) hintEl.innerText = `About ${formatAutoTuneDuration(estimateAutoTuneSeconds(false))}, or ${formatAutoTuneDuration(estimateAutoTuneSeconds(true))} with a saved baseline.`;
 }
 
 function setAutoTuneActionsVisible(visible) {
@@ -3089,6 +3313,7 @@ function setAutoTuneActionsVisible(visible) {
     });
 }
 
+// For runs owned by the Android backend, which still repeat the workload.
 // Recommended PL1 is the lowest PL1 a completed run ended on: the value that met the limits every time.
 function summarizeAutoTuneSession(session) {
     const finished = session.completed.filter((run) => !run.aborted);
@@ -3099,6 +3324,8 @@ function summarizeAutoTuneSession(session) {
 }
 
 function renderAutoTuneSession(session, final) {
+    const reportButton = document.getElementById('auto-tune-report');
+    if (reportButton) reportButton.hidden = true;
     const resultEl = document.getElementById('auto-tune-result');
     const summaryEl = document.getElementById('auto-tune-summary');
     const stateEl = document.getElementById('auto-tune-result-state');
@@ -3108,9 +3335,8 @@ function renderAutoTuneSession(session, final) {
     const line = (text, cls = '') => html.push(cls ? `<span class="${cls}">${escapeHtml(text)}</span>` : escapeHtml(text));
     const col = (text, width) => `${text}`.padEnd(width);
     const watts = (value) => formatTuneValue(value, 3, ' W');
-    const startedText = new Date(session.startedAt).toLocaleString('en-US', { year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-
-    line(`Auto Tune \u00b7 ${session.workloads.join(' + ')} (${session.duration}s per run) \u00b7 ${startedText} \u00b7 Fan: ${session.fanText}`, 'tune-muted');
+    const timeline = formatAutoTuneTimeline(session.startedAt, session.runs, session.duration, session.finishedAt, session.timelineEndLabel);
+    line(`Auto Tune \u00b7 ${session.workloads.join(' + ')} (${session.duration}s/run) \u00b7 ${timeline} \u00b7 Fan: ${session.fanText}`, 'tune-muted');
     line(`${col('Run', 5)}${col('Start PL1', 12)}${col('End PL1', 12)}${col('PL1 steps', 16)}Peak SoC / TSR0 / TSR1`, 'tune-muted');
     session.completed.forEach((run) => {
         const peaks = ['soc', 'tsr0', 'tsr1'].map((sensor) => formatTuneValue(run.peaks[sensor], 1)).join(' / ');
@@ -3127,7 +3353,10 @@ function renderAutoTuneSession(session, final) {
         line(`Recommended PL1: ${watts(summary.recommendedPl1)} (lowest end-of-run PL1 in ${summary.finishedRuns} run${summary.finishedRuns === 1 ? '' : 's'}; started at ${watts(session.startingPl1)})`, 'tune-action');
         if (summary.settled) line('Settled: the last run held this value without a reduction.', 'tune-ok');
         else if (summary.finishedRuns < session.runs) line(`Stopped after ${summary.finishedRuns} of ${session.runs} runs, so the value may not have settled.`, 'tune-warn');
-        else line(`Not settled: the final run made ${last.reductions} PL1 reduction(s) and ${last.recoveries} recovery step(s). Use more or longer runs before relying on this value.`, 'tune-warn');
+        else {
+            const last = session.completed.filter((run) => !run.aborted).at(-1);
+            line(`Not settled: the final run made ${last.reductions} PL1 reduction(s) and ${last.recoveries} recovery step(s). Use more or longer runs before relying on this value.`, 'tune-warn');
+        }
         line(`Limits: SoC ${session.thresholds.soc} \u00b0C (${session.socWindowSeconds}s average) \u00b7 TSR0 ${session.thresholds.tsr0} \u00b0C \u00b7 TSR1 ${session.thresholds.tsr1} \u00b0C`, 'tune-muted');
         line(`The pre-run PL1 (${watts(session.restorePl1Watts)}) is restored when Auto Tune ends. Apply to Device keeps the recommendation until reboot.`, 'tune-muted');
         line('Review Tuned Thermal HAL JSON opens a JSON capped at the recommendation; nothing is saved until you save it.', 'tune-muted');
@@ -3145,56 +3374,337 @@ function renderAutoTuneSession(session, final) {
     return summary;
 }
 
-function beginAutoTuneRun() {
-    const session = autoTuneSession;
-    const runIndex = session.completed.length + 1;
-    // startingPl1 is the ceiling PL1 may recover to, so every run keeps the session's first value.
-    autoTuneDryRun = {
-        runIndex, thresholds: session.thresholds, workloads: session.workloads, duration: session.duration,
-        startedAt: Date.now(), startingPl1: session.startingPl1, runStartPl1: Number(document.getElementById('tune-pl1')?.value), adjustments: []
+function setAutoTuneStatus(text) {
+    const statusEl = document.getElementById('auto-tune-status');
+    if (statusEl) statusEl.innerText = text;
+}
+
+// A saved baseline counts only when it was measured at this device's system PL1/PL2.
+function parseAutoTuneBaseline(text, pl1Watts, pl2Watts) {
+    let data;
+    try { data = JSON.parse(text); } catch (error) { return null; }
+    const matches = (value, expected) => Number.isFinite(value) && Math.abs(value - expected) < 0.01;
+    if (!data || !matches(data.pl1Watts, pl1Watts) || !matches(data.pl2Watts, pl2Watts) || !(data.single > 0) || !(data.multi > 0)) return null;
+    return {
+        single: data.single, multi: data.multi, gpu: Number.isFinite(data.gpu) ? data.gpu : null,
+        pl1Watts: data.pl1Watts, pl2Watts: data.pl2Watts, recordedAt: data.recordedAt || null, reused: true
     };
-    resetThermalTuneTracking();
-    thermalTuneAverages = {};
-    const statusEl = document.getElementById('auto-tune-status');
-    if (statusEl) statusEl.innerText = `Auto Tune run ${runIndex}/${session.runs} in progress. Fan: ${session.fanText}. SoC uses a ${session.socWindowSeconds}s average.`;
 }
 
-function startAutoTuneCooldown() {
+function readAutoTuneGeekbenchScores(run) {
+    const cards = run ? collectGeekbenchScores(run).cards : [];
+    const [single, multi, gpu] = ['single', 'multi', 'gpu'].map((column) => geekbenchColumnScore(cards, column));
+    return single > 0 && multi > 0 ? { single, multi, gpu: Number.isFinite(gpu) ? gpu : null } : null;
+}
+
+// Stable power is the average package power over the last stableWindowSeconds of the workload.
+function summarizeAutoTuneWorkload(run, peaks, finishedAt) {
+    const plan = AUTO_TUNE_PLAN;
+    const startedAt = run.workloadStartedAt ?? run.samples[0]?.at ?? run.startedAt;
+    const endedAt = Math.min(finishedAt, startedAt + plan.workloadSeconds * 1000);
+    const windowStart = endedAt - plan.stableWindowSeconds * 1000;
+    const windowSamples = run.samples.filter((sample) => sample.at >= windowStart && sample.at <= endedAt);
+    const stablePowerWatts = average(windowSamples.map((sample) => sample.pkg));
+    const settled = windowSamples.length >= plan.stableWindowSeconds / 2
+        && !windowSamples.some((sample) => sample.over)
+        && !run.adjustments.some((adjustment) => adjustment.at >= windowStart);
+    // Power well below the PL1 in effect means something else held the device back, so that power is PL1 MAX.
+    const pl1Max = !Number.isFinite(stablePowerWatts) || stablePowerWatts >= run.currentPl1 - plan.pl1MatchWatts
+        ? run.currentPl1
+        : Math.floor(stablePowerWatts / plan.stepWatts) * plan.stepWatts;
+    const overSamples = run.samples.filter((sample) => sample.over);
+    // Time at a limit comes from the sample timestamps, so it holds at any sample rate; a telemetry gap counts as 5 s at most.
+    let overLimitMs = 0;
+    let overLimitAtFloorMs = 0;
+    run.samples.forEach((sample, index) => {
+        if (!sample.over || !index) return;
+        const elapsed = Math.min(sample.at - run.samples[index - 1].at, 5000);
+        overLimitMs += elapsed;
+        if (sample.pl1 <= run.floorPl1 + 0.001) overLimitAtFloorMs += elapsed;
+    });
+    return {
+        startPl1: run.startPl1, endPl1: run.currentPl1, floorPl1: run.floorPl1,
+        reductions: run.adjustments.length, stablePowerWatts, settled, pl1Max,
+        firstLimitSeconds: overSamples.length ? Math.max(0, Math.round((overSamples[0].at - startedAt) / 1000)) : null,
+        overLimitSeconds: Math.round(overLimitMs / 1000),
+        overLimitAtFloorSeconds: Math.round(overLimitAtFloorMs / 1000),
+        elapsedSeconds: Math.round((finishedAt - startedAt) / 1000),
+        peaks: { ...peaks }, adjustments: run.adjustments
+    };
+}
+
+// Setup waits for the Geekbench package, then for the baseline saved on the device.
+function continueAutoTuneSetup() {
     const session = autoTuneSession;
-    const next = session.completed.length + 1;
-    // Late finish lines from the run that just ended must not end the session.
-    pipelineAwaitingStart = true;
-    const startedAt = Date.now();
-    startPipelineCountdown(AUTO_TUNE_COOLDOWN_MAX_SECONDS, `Cooling down for run ${next}/${session.runs}, at most`);
-    const statusEl = document.getElementById('auto-tune-status');
-    if (statusEl) statusEl.innerText = `Run ${next - 1}/${session.runs} done. Cooling down below the recovery band before run ${next}.`;
-    session.cooldownTimer = setInterval(() => {
-        const elapsed = (Date.now() - startedAt) / 1000;
-        const cooled = Object.entries(readThermalTuneSources()).every(([sensor, value]) =>
-            !Number.isFinite(session.thresholds[sensor]) || value <= session.thresholds[sensor] - session.control.hysteresisCelsius);
-        if (elapsed < AUTO_TUNE_COOLDOWN_MIN_SECONDS || (!cooled && elapsed < AUTO_TUNE_COOLDOWN_MAX_SECONDS)) return;
-        clearInterval(session.cooldownTimer);
-        session.cooldownTimer = null;
-        if (autoTuneSession !== session || !isPipelineRunning) return;
-        beginAutoTuneRun();
-        const fishCount = document.getElementById('aquarium-fish-count')?.value || '30000';
-        const geekbench = getGeekbenchSelection();
-        startPipelineCountdown(session.duration, `Run ${next}/${session.runs}`);
-        appendConsole(`[TPTS Pipeline] Auto Tune run ${next}/${session.runs}: ${session.workloads.join(', ')} (${session.duration}s).`);
-        sendAdb(['START_AUTOPILOT_PIPELINE', String(session.duration), session.workloads.join(','), fishCount, geekbench.cpu, geekbench.gpu]);
-    }, 1000);
+    if (!session || session.stage !== 'preparing') return;
+    if (geekbenchPackageState !== 'ready') {
+        if (!session.geekbenchRequested) {
+            session.geekbenchRequested = true;
+            setAutoTuneStatus('Preparing the Geekbench package...');
+            requestGeekbenchPackage();
+        } else if (geekbenchPackageState === 'error') {
+            failAutoTuneFlow(`Geekbench is not available. ${document.getElementById('geekbench-package-status')?.innerText || ''}`.trim());
+        } else if (geekbenchPackageState === 'downloading') {
+            setAutoTuneStatus('Downloading the Geekbench package. This happens only once.');
+        }
+        return;
+    }
+    if (session.baseline === undefined) {
+        if (!session.rerunBaseline) {
+            if (!session.baselineRequestedAt) {
+                session.baselineRequestedAt = Date.now();
+                setAutoTuneStatus('Checking the device for a saved Geekbench baseline...');
+                sendAdb(['-s', connectedDeviceTarget, 'shell', `printf 'TPTS_AUTOTUNE_BASELINE:%s\\n' "$(cat ${AUTO_TUNE_BASELINE_PATH} 2>/dev/null | tr -d '\\n')"`]);
+            }
+            return;
+        }
+        session.baseline = null;
+    }
+    startAutoTunePhases(session);
 }
 
-// Ends an Auto Tune session that will not continue (stopped by the user or the device went away).
+function handleAutoTuneBaselineOutput(rawLog) {
+    const saved = rawLog.match(/^TPTS_AUTOTUNE_BASELINE_(SAVED|FAILED)/m);
+    if (saved) {
+        appendConsole(saved[1] === 'SAVED'
+            ? `[Auto Tune] Baseline saved on the device: ${AUTO_TUNE_BASELINE_PATH}`
+            : '[Auto Tune] Could not save the baseline on the device. The next Auto Tune will measure it again.');
+        return true;
+    }
+    const match = rawLog.match(/^TPTS_AUTOTUNE_BASELINE:(.*)$/m);
+    if (!match) return false;
+    const session = autoTuneSession;
+    if (session?.stage === 'preparing' && session.baseline === undefined) {
+        session.baseline = parseAutoTuneBaseline(match[1], session.pl1Min, session.defaultPl2);
+        continueAutoTuneSetup();
+    }
+    return true;
+}
+
+function saveAutoTuneBaseline(baseline) {
+    // The JSON is passed in single quotes, so none may remain inside it.
+    const json = JSON.stringify({ schemaVersion: 1, product: deviceProductName, ...baseline }).replace(/'/g, '');
+    sendAdb(['-s', connectedDeviceTarget, 'shell', `printf %s '${json}' > ${AUTO_TUNE_BASELINE_PATH} && echo TPTS_AUTOTUNE_BASELINE_SAVED || echo TPTS_AUTOTUNE_BASELINE_FAILED`]);
+}
+
+function startAutoTunePhases(session) {
+    const steps = session.baseline ? ['search', 'compare', 'profile'] : ['baseline', 'search', 'compare', 'profile'];
+    // The device cools down between steps.
+    session.phases = steps.flatMap((kind, index) => index ? [{ kind: 'cooldown' }, { kind }] : [{ kind }]);
+    session.stage = 'running';
+    session.etaAt = Date.now() + estimateAutoTuneSeconds(Boolean(session.baseline)) * 1000;
+    appendConsole(`[Auto Tune] Started ${formatAutoTuneClock(session.startedAt)} \u00b7 ETA ${formatAutoTuneClock(session.etaAt)}. ${session.baseline
+        ? 'Using the Geekbench baseline saved on the device.'
+        : 'Measuring the Geekbench baseline at the system PL1 first.'}`);
+    startNextAutoTunePhase();
+}
+
+function startNextAutoTunePhase() {
+    const session = autoTuneSession;
+    const plan = AUTO_TUNE_PLAN;
+    session.phaseIndex += 1;
+    const phase = session.phases[session.phaseIndex];
+    phase.startedAt = Date.now();
+    // Until the next pipeline reports its start, late lines from the previous one must not end this step.
+    pipelineAwaitingStart = true;
+    if (phase.kind === 'cooldown') {
+        const next = AUTO_TUNE_STEP_LABELS[session.phases[session.phaseIndex + 1].kind];
+        phase.endsAt = phase.startedAt + plan.cooldownSeconds * 1000;
+        startPipelineCountdown(plan.cooldownSeconds, `Cooldown before ${next}`);
+        setAutoTuneStatus(`Cooling down for ${formatAutoTuneDuration(plan.cooldownSeconds)} before ${next}.`);
+        renderAutoTuneFlow(session, false);
+        return;
+    }
+    const label = AUTO_TUNE_STEP_LABELS[phase.kind];
+    const pl1 = phase.kind === 'baseline' ? session.pl1Min : phase.kind === 'search' ? session.startPl1 : session.pl1Max;
+    session.powerTouched = true;
+    if (phase.kind === 'baseline') resetPowerLimitsToSystemDefault();
+    else if (!applyAutoTunePower(pl1, session.pl2)) return failAutoTuneFlow(`Could not apply PL1 ${formatPowerWatts(pl1)} W for ${label}.`);
+    phase.pl1Watts = pl1;
+    appendConsole(`[Auto Tune] ${label}: PL1 ${formatPowerWatts(pl1)} W.`);
+    setAutoTuneStatus(`${label} \u00b7 PL1 ${formatPowerWatts(pl1)} W`);
+    if (phase.kind === 'baseline' || phase.kind === 'compare') {
+        // The device script lets Geekbench run for up to an hour.
+        phase.deadlineAt = phase.startedAt + 3900 * 1000;
+        startGeekbenchRun(plan.geekbench);
+        geekbenchRun.pl1Watts = pl1;
+        phase.geekbenchRun = geekbenchRun;
+        startPipelineCountdown(estimateGeekbenchSeconds(plan.geekbench), `${label} est. remaining`);
+        sendAdb(['START_AUTOPILOT_PIPELINE', String(GEEKBENCH_MODE_MIN_DURATION_SECONDS), 'geekbench', String(session.fishCount), plan.geekbench.cpu, plan.geekbench.gpu]);
+    } else {
+        const search = phase.kind === 'search';
+        phase.deadlineAt = phase.startedAt + (plan.workloadSeconds + 300) * 1000;
+        autoTuneDryRun = {
+            kind: phase.kind, startedAt: phase.startedAt, workloadStartedAt: null,
+            startPl1: pl1, currentPl1: pl1,
+            // The profile stops at PL1 MIN; when PL1 MAX is not above it there is nothing to step through.
+            floorPl1: search ? session.pl1Min : Math.min(session.pl1Min, pl1),
+            stepSeconds: search ? plan.searchStepSeconds : plan.profileStepSeconds,
+            pl2: session.pl2, thresholds: session.thresholds, socWindowSeconds: session.socWindowSeconds,
+            samples: [], adjustments: []
+        };
+        resetThermalTuneTracking();
+        thermalTuneAverages = {};
+        startPipelineCountdown(plan.workloadSeconds, label);
+        sendAdb(['START_AUTOPILOT_PIPELINE', String(plan.workloadSeconds), session.workloads.join(','), String(session.fishCount), 'off', 'off']);
+    }
+    renderAutoTuneFlow(session, false);
+}
+
+// Called every second and on every sample, so a throttled background tab still advances on device telemetry.
+function tickAutoTuneFlow() {
+    const session = autoTuneSession;
+    if (!session || session.localManaged) return;
+    const now = Date.now();
+    if (session.stage === 'preparing') {
+        if (session.baseline === undefined && session.baselineRequestedAt && now - session.baselineRequestedAt > 10000) {
+            appendConsole('[Auto Tune] The device did not report a saved baseline; measuring it now.');
+            session.baseline = null;
+            continueAutoTuneSetup();
+        }
+        return;
+    }
+    const phase = session.phases[session.phaseIndex];
+    if (!phase) return;
+    if (phase.kind === 'cooldown') {
+        if (now < phase.endsAt) return;
+        phase.finishedAt = now;
+        startNextAutoTunePhase();
+    } else if (now > phase.deadlineAt) {
+        // A pipeline that never reports its end would otherwise hold an unattended run forever.
+        sendAdb(['STOP_PIPELINE']);
+        failAutoTuneFlow(`${AUTO_TUNE_STEP_LABELS[phase.kind]} did not finish in time.`);
+    }
+}
+
+function renderAutoTuneFlow(session, final) {
+    const resultEl = document.getElementById('auto-tune-result');
+    const summaryEl = document.getElementById('auto-tune-summary');
+    const stateEl = document.getElementById('auto-tune-result-state');
+    if (!resultEl || !summaryEl || !stateEl) return;
+    const plan = AUTO_TUNE_PLAN;
+    const html = [];
+    const line = (text, cls = '') => html.push(cls ? `<span class="${cls}">${escapeHtml(text)}</span>` : escapeHtml(text));
+    const col = (text, width) => `${text}`.padEnd(width);
+    const watts = (value) => formatTuneValue(value, 3, ' W');
+    const power = (value) => formatTuneValue(value, 2, ' W');
+    const stepResult = (kind) => session.phases.find((phase) => phase.kind === kind)?.result;
+    const search = stepResult('search');
+    const profile = stepResult('profile');
+    const hasPl1Max = Boolean(search && !search.aborted && Number.isFinite(session.pl1Max));
+    const timeline = final
+        ? `${session.error ? 'ended' : session.stopped ? 'stopped' : 'finished'} ${formatAutoTuneClock(session.finishedAt)}`
+        : `ETA ${formatAutoTuneClock(session.etaAt)}`;
+    line(`Auto Tune \u00b7 ${session.workloads.join(' + ')} \u00b7 Started ${formatAutoTuneClock(session.startedAt)} \u00b7 ${timeline} \u00b7 Fan: ${session.fanText}`, 'tune-muted');
+    line(`Limits: SoC ${session.thresholds.soc} \u00b0C (${session.socWindowSeconds}s average) \u00b7 TSR0 ${session.thresholds.tsr0} \u00b0C \u00b7 TSR1 ${session.thresholds.tsr1} \u00b0C \u00b7 PL1 MIN ${watts(session.pl1Min)} (system PL1)`, 'tune-muted');
+    html.push('');
+    line(`${col('Step', 22)}Result (peak = SoC / TSR0 / TSR1)`, 'tune-muted');
+    if (session.baseline?.reused) {
+        line(`${col(AUTO_TUNE_STEP_LABELS.baseline, 22)}saved on the device${session.baseline.recordedAt ? ` (${session.baseline.recordedAt.slice(0, 10)})` : ''}`, 'tune-ok');
+    }
+    session.phases.forEach((phase, index) => {
+        if (phase.kind === 'cooldown') return;
+        const label = col(AUTO_TUNE_STEP_LABELS[phase.kind], 22);
+        const result = phase.result;
+        if (result) {
+            const peaks = ['soc', 'tsr0', 'tsr1'].map((sensor) => formatTuneValue(result.peaks[sensor], 1)).join(' / ');
+            line(`${label}PL1 ${watts(result.startPl1)} \u2192 ${watts(result.endPl1)} \u00b7 ${result.reductions} reduction${result.reductions === 1 ? '' : 's'} \u00b7 stable ${power(result.stablePowerWatts)} \u00b7 peak ${peaks} \u00b0C${result.aborted ? '  (stopped early)' : ''}`,
+                result.aborted ? 'tune-warn' : result.reductions ? 'tune-action' : 'tune-ok');
+            if (result.overLimitAtFloorSeconds) line(`${col('', 22)}At a limit for ${result.overLimitAtFloorSeconds}s at ${watts(result.floorPl1)}, the lowest PL1 for this step.`, 'tune-over');
+        } else if (phase.scores) {
+            line(`${label}done at PL1 ${watts(phase.pl1Watts)}`, 'tune-ok');
+        } else {
+            line(`${label}${final ? 'not completed' : index === session.phaseIndex ? 'running' : 'pending'}`, 'tune-muted');
+        }
+    });
+
+    if (hasPl1Max) {
+        const lastWindow = formatAutoTuneDuration(plan.stableWindowSeconds);
+        html.push('');
+        line(`PL1 MAX: ${watts(session.pl1Max)}${search.settled ? '' : ' (not settled)'}`, 'tune-action');
+        line(session.pl1Max < search.endPl1 - 0.001
+            ? `Stable package power over the last ${lastWindow} was ${power(search.stablePowerWatts)}, below the PL1 in effect (${watts(search.endPl1)}).`
+            : `The device held PL1 ${watts(search.endPl1)} over the last ${lastWindow} (stable package power ${power(search.stablePowerWatts)}).`, 'tune-muted');
+        if (!search.settled) line(`Not settled: PL1 was reduced or a limit was reached in the last ${lastWindow}. Treat PL1 MAX as a candidate.`, 'tune-warn');
+        if (session.pl1Max <= session.pl1Min + 0.001) line('PL1 MAX is not above the system PL1. To search higher, apply a higher PL1 in Manual Tune before Auto Tune.', 'tune-warn');
+    }
+
+    if (session.baseline) {
+        const compare = session.compare;
+        html.push('');
+        line(`${col('Geekbench', 16)}${col(`PL1 init ${watts(session.pl1Min)}`, 22)}${compare ? `${col(`PL1 MAX ${watts(compare.pl1Watts)}`, 22)}Change` : ''}`, 'tune-muted');
+        [['Single-Core', 'single'], ['Multi-Core', 'multi'], [`GPU (${plan.geekbench.gpu})`, 'gpu']].forEach(([label, key]) => {
+            const before = session.baseline[key];
+            const after = compare?.[key];
+            const change = before > 0 && Number.isFinite(after) ? `${after >= before ? '+' : ''}${((after - before) / before * 100).toFixed(1)}%` : '--';
+            line(`${col(label, 16)}${col(formatGeekbenchScore(before), 22)}${compare ? `${col(formatGeekbenchScore(after), 22)}${change}` : ''}`);
+        });
+    }
+
+    if (profile && !profile.aborted) {
+        html.push('');
+        line('Thermal HAL reference', 'tune-muted');
+        line(`Power range: PL1 MIN ${watts(session.pl1Min)} to PL1 MAX ${watts(session.pl1Max)} \u00b7 held ${watts(profile.endPl1)} with ${plan.stepWatts} W steps every ${plan.profileStepSeconds}s`);
+        line(profile.firstLimitSeconds === null
+            ? 'No limit was reached during the throttle profile.'
+            : `First limit after ${profile.firstLimitSeconds}s \u00b7 at a limit for ${profile.overLimitSeconds}s in total`);
+    }
+
+    if (final) {
+        html.push('');
+        if (session.error) line(`Stopped: ${session.error}`, 'tune-over');
+        else if (session.stopped) line('Stopped before the plan finished.', 'tune-warn');
+        if (session.powerTouched) line(`The pre-run PL1 (${watts(session.restorePl1Watts)}) is restored when Auto Tune ends.${hasPl1Max ? ' Apply to Device keeps PL1 MAX until reboot.' : ''}`, 'tune-muted');
+        if (hasPl1Max) {
+            const json = thermalJsonLoadedText ? buildAutoTuneThermalJson({ recommendedPl1Watts: session.pl1Max, pl1MinWatts: session.pl1Min }, session.thresholds) : null;
+            line(!json ? 'Load the Thermal HAL JSON to see the recommended version.'
+                : json.changed ? `Recommended Thermal HAL JSON: ${json.summary}. Review Tuned JSON opens it; nothing is saved until you save it.`
+                : `Recommended Thermal HAL JSON: the same as the device's. ${json.reason}`, 'tune-muted');
+        }
+    }
+
+    const current = session.phases[session.phaseIndex];
+    resultEl.hidden = false;
+    stateEl.innerText = !final ? (current?.kind === 'cooldown' ? 'Cooldown' : AUTO_TUNE_STEP_LABELS[current?.kind] || 'Running')
+        : !hasPl1Max ? 'Stopped'
+        : session.error || session.stopped ? 'Stopped \u00b7 PL1 MAX found'
+        : search.settled ? 'PL1 MAX ready' : 'PL1 MAX (not settled)';
+    summaryEl.innerHTML = html.join('\n');
+    const titleEl = document.getElementById('auto-tune-result-title');
+    if (titleEl) titleEl.innerText = '\u2699 Auto Tune Result';
+    const downloadEl = document.getElementById('auto-tune-download');
+    if (downloadEl) { downloadEl.innerText = 'Download Power Profile'; downloadEl.title = ''; }
+    setAutoTuneActionsVisible(final && hasPl1Max);
+}
+
+function endAutoTuneFlow(session) {
+    if (session.timer) clearInterval(session.timer);
+    autoTuneSession = null;
+    autoTuneDryRun = null;
+    finalizeAutoTuneSession(session);
+}
+
+function failAutoTuneFlow(message) {
+    const session = autoTuneSession;
+    if (!session) return false;
+    session.error = message;
+    endAutoTuneFlow(session);
+    restoreAllUiToIdle();
+    return false;
+}
+
+// Ends an Auto Tune flow that will not continue (stopped by the user or the device went away).
 function stopAutoTuneSession(render = false) {
     const session = autoTuneSession;
-    if (session?.cooldownTimer) clearInterval(session.cooldownTimer);
-    if (session && render) {
-        if (autoTuneDryRun) finishAutoTuneDryRun(true);
-        else finalizeAutoTuneSession(session);
-    }
-    autoTuneDryRun = null;
+    const run = autoTuneDryRun;
+    if (session?.timer) clearInterval(session.timer);
     autoTuneSession = null;
+    autoTuneDryRun = null;
+    if (!session || session.localManaged || !render) return;
+    session.stopped = true;
+    const phase = session.phases[session.phaseIndex];
+    if (phase && run) phase.result = { ...summarizeAutoTuneWorkload(run, thermalTunePeaks, Date.now()), aborted: true };
+    finalizeAutoTuneSession(session);
 }
 
 function restoreAutoTuneStartingPl1(session) {
@@ -3203,6 +3713,8 @@ function restoreAutoTuneStartingPl1(session) {
     input.value = session.restorePl1Input;
     if (session.restorePl1UserEdited) input.dataset.userEdited = '1';
     else delete input.dataset.userEdited;
+    const pl2Input = document.getElementById('tune-pl2');
+    if (pl2Input && typeof session.restorePl2Input === 'string') pl2Input.value = session.restorePl2Input;
     const restored = isDeviceConnected && applyPowerLimits() === true;
     syncAutoTuneStartHint();
     if (restored) appendConsole(`[Auto Tune] Restored the pre-run PL1 setting: ${formatPowerWatts(Number(input.value))} W. The recommendation was not applied.`);
@@ -3211,41 +3723,61 @@ function restoreAutoTuneStartingPl1(session) {
 }
 
 function finalizeAutoTuneSession(session) {
-    const summary = renderAutoTuneSession(session, true);
-    const stoppedEarly = summary.finishedRuns < session.runs;
-    const finalPl1 = Number(document.getElementById('tune-pl1')?.value);
+    session.finishedAt = Date.now();
+    renderAutoTuneFlow(session, true);
+    const stepResult = (kind) => session.phases.find((phase) => phase.kind === kind)?.result;
+    const search = stepResult('search');
+    const profile = stepResult('profile');
+    const pl1Max = search && !search.aborted && Number.isFinite(session.pl1Max) ? session.pl1Max : null;
+    const timestamp = (value) => value ? new Date(value).toISOString() : null;
     autoTuneResult = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         profileName: `auto-tune-${new Date().toISOString().replace(/[:.]/g, '-')}`,
         source: 'tpts-auto-tune',
         device: { product: deviceProductName, platform: devicePlatformName },
         fanControl: session.fanText,
         workloads: session.workloads,
-        runDurationSeconds: session.duration,
-        runsRequested: session.runs,
-        runsCompleted: summary.finishedRuns,
-        stoppedEarly,
-        settled: summary.settled,
+        plan: AUTO_TUNE_PLAN,
         limits: session.thresholds,
         socAveragingPeriodSeconds: session.socWindowSeconds,
-        recovery: { holdSeconds: session.control.settleSeconds, hysteresisCelsius: session.control.hysteresisCelsius },
-        power: { startingPl1Watts: session.startingPl1, recommendedPl1Watts: summary.recommendedPl1, finalPl1Watts: finalPl1, pl2Watts: session.pl2 },
-        runs: session.completed
+        stopped: Boolean(session.stopped),
+        error: session.error || null,
+        settled: Boolean(pl1Max !== null && search.settled),
+        power: {
+            pl1MinWatts: session.pl1Min, startingPl1Watts: session.startPl1, pl1MaxWatts: pl1Max, recommendedPl1Watts: pl1Max,
+            profileEndPl1Watts: profile && !profile.aborted ? profile.endPl1 : null, pl2Watts: session.pl2
+        },
+        geekbench: { baseline: session.baseline || null, atPl1Max: session.compare },
+        steps: session.phases.filter((phase) => phase.kind !== 'cooldown').map((phase) => ({
+            kind: phase.kind, startedAt: timestamp(phase.startedAt), finishedAt: timestamp(phase.finishedAt),
+            pl1Watts: phase.pl1Watts ?? null, scores: phase.scores || null, result: phase.result || null
+        }))
     };
-    restoreAutoTuneStartingPl1(session);
+    autoTuneReport = {
+        result: autoTuneResult,
+        startedAt: session.startedAt,
+        finishedAt: session.finishedAt,
+        phases: session.phases.filter((phase) => Number.isFinite(phase.startedAt)).map((phase) => ({
+            kind: phase.kind, startedAt: phase.startedAt, finishedAt: phase.finishedAt || null
+        })),
+        samples: session.reportSamples,
+        summary: document.getElementById('auto-tune-summary')?.innerText || ''
+    };
+    const reportButton = document.getElementById('auto-tune-report');
+    if (reportButton) reportButton.hidden = false;
+    if (session.powerTouched) restoreAutoTuneStartingPl1(session);
     document.getElementById('auto-tune-result')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    const statusEl = document.getElementById('auto-tune-status');
-    if (statusEl) statusEl.innerText = summary.recommendedPl1 === null
-        ? 'Auto Tune stopped before a run finished.'
-        : `Auto Tune ${stoppedEarly ? 'stopped' : 'finished'}: recommended PL1 ${formatPowerWatts(summary.recommendedPl1)} W. Apply it to the device, review the tuned Thermal HAL JSON, or download the profile.`;
-    if (summary.recommendedPl1 !== null) appendConsole(`[Auto Tune] Recommended PL1 ${formatPowerWatts(summary.recommendedPl1)} W after ${summary.finishedRuns} run(s)${summary.settled ? '' : ' (not settled)'}.`);
+    const outcome = session.error ? `Stopped: ${session.error}` : session.stopped ? 'Stopped' : 'Complete';
+    const message = `${outcome}${pl1Max === null ? '' : ` \u00b7 PL1 MAX ${formatPowerWatts(pl1Max)} W${search.settled ? '' : ' (not settled)'}`}`;
+    setAutoTuneStatus(message);
+    appendConsole(`[Auto Tune] ${message} \u00b7 Started ${formatAutoTuneClock(session.startedAt)} \u00b7 ended ${formatAutoTuneClock(session.finishedAt)}.`);
 }
 
 function applyAutoTuneRecommendation() {
     const pl1 = autoTuneResult?.power?.recommendedPl1Watts;
-    if (!Number.isFinite(pl1)) return alert('Run Auto Tune to completion first.');
-    if (!isDeviceConnected) return alert('Connect device first!');
-    if (isPipelineRunning) return alert('Wait for the running test to finish.');
+    if (!Number.isFinite(pl1)) return alert('Complete Auto Tune first.');
+    if (!isDeviceConnected) return alert('Connect a device first.');
+    if (isPipelineRunning) return alert('Wait for the test to finish.');
     const pl1Input = document.getElementById('tune-pl1');
     if (!pl1Input) return;
     pl1Input.value = formatPowerWatts(pl1);
@@ -3253,7 +3785,7 @@ function applyAutoTuneRecommendation() {
     if (applyPowerLimits() !== true) return;
     syncAutoTuneStartHint();
     const statusEl = document.getElementById('auto-tune-status');
-    if (statusEl) statusEl.innerText = `Applied the recommended PL1 ${formatPowerWatts(pl1)} W to the device. It lasts until a reboot or Reset to System Default.`;
+    if (statusEl) statusEl.innerText = `PL1 ${formatPowerWatts(pl1)} W applied until reboot or reset.`;
 }
 
 // Caps the Thermal HAL's power-cap cooling devices at pl1Watts so the HAL never raises PL1 above the tuned value.
@@ -3287,18 +3819,125 @@ function buildTunedPowerCapConfig(config, pl1Watts) {
     return { changed: true, config: updated, summary: notes.join('; ') };
 }
 
+// Writes an Auto Tune result as the Thermal HAL's stepwise PL1 throttle (User Guide, "Dynamic cooling device control"):
+// above its limit a sensor lowers PL1 one State2Power entry per PassiveDelay, from PL1 MAX down to PL1 MIN.
+function buildStepwisePl1Config(config, { pl1MaxWatts, pl1MinWatts, limits }) {
+    const plan = AUTO_TUNE_PLAN;
+    const updated = JSON.parse(JSON.stringify(config));
+    const device = (Array.isArray(updated.CoolingDevices) ? updated.CoolingDevices : [])
+        .find((candidate) => candidate?.PowerCap && Array.isArray(candidate.State2Power));
+    if (!device) return { changed: false, reason: 'The Thermal HAL JSON on this device has no power-cap cooling device, so there is nothing to tune in it. Use Apply to Device instead.' };
+    // State2Power is in thermal units; State2Power / Multiplier is the microwatt value written to the device.
+    const unitsPerWatt = 1e6 * (Number.isFinite(device.Multiplier) && device.Multiplier > 0 ? device.Multiplier : 1);
+    const power = (watts) => Math.round(watts * unitsPerWatt * 1e6) / 1e6;
+    const states = [];
+    for (let watts = pl1MaxWatts; watts > pl1MinWatts + 0.001; watts -= plan.stepWatts) states.push(power(watts));
+    states.push(power(pl1MinWatts));
+    device.State2Power = states;
+    const stepMs = plan.profileStepSeconds * 1000;
+    const earlyGapCelsius = 5;
+    const sensors = thermalJsonSensors(updated);
+    const bindingOf = (sensor) => (Array.isArray(sensor?.BindedCdevInfo) ? sensor.BindedCdevInfo : []).find((binding) => binding?.CdevRequest === device.Name);
+    const tuned = new Set();
+    const notes = [`${device.Name}: ${formatPowerWatts(pl1MaxWatts)} W to ${formatPowerWatts(pl1MinWatts)} W in ${plan.stepWatts} W steps`];
+    // One degree over the limit takes the budget from PL1 MAX to PL1 MIN; MaxThrottleStep then limits the drop to one entry.
+    const pidValues = (scale) => ({
+        K_Po: (states[0] - states.at(-1)) / scale, K_Pu: (states[0] - states.at(-1)) / scale,
+        K_I: 0, K_D: 0, I_Max: 0, I_Cutoff: 0, S_Power: states[0], MinAllocPower: states.at(-1), MaxAllocPower: states[0]
+    });
+
+    Object.entries(AUTO_TUNE_LIMIT_SENSORS).forEach(([key, zone]) => {
+        const limit = limits[key];
+        if (!Number.isFinite(limit)) return;
+        const label = key === 'soc' ? 'SoC' : key.toUpperCase();
+        const existing = sensors.find((sensor) => bindingOf(sensor) && thermalJsonPidIndex(sensor) >= 0
+            && `${thermalJsonSensorZone(updated, sensor)}`.toLowerCase() === zone.toLowerCase());
+        if (!existing) {
+            const name = `VIRTUAL-${label.toUpperCase()}-PL1-PID`;
+            if (sensors.some((sensor) => sensor?.Name === name)) {
+                notes.push(`${name} not added: a sensor with that name already exists and does not lower PL1 for ${label}`);
+                return;
+            }
+            if (!sensors.some((sensor) => sensor?.Name === zone)) sensors.unshift({ Name: zone, Type: 'UNKNOWN' });
+            const perSeverity = (value) => ['NaN', 'NaN', value, 'NaN', 'NaN', 'NaN', 'NaN'];
+            const created = {
+                Name: name, Type: 'UNKNOWN', VirtualSensor: true, Formula: 'MAXIMUM',
+                Combination: [zone], Coefficient: [1], Multiplier: 0.001, PollingDelay: stepMs, PassiveDelay: stepMs,
+                HotThreshold: ['NaN', limit - earlyGapCelsius, limit, 'NaN', 'NaN', 'NaN', 'NaN'],
+                PIDInfo: { ...Object.fromEntries(Object.entries(pidValues(1)).map(([name, value]) => [name, perSeverity(value)])), I_Default: 0 },
+                BindedCdevInfo: [{ CdevRequest: device.Name, CdevWeightForPID: Array(7).fill(1), MaxThrottleStep: 1, MaxReleaseStep: 1, LimitInfo: Array(7).fill(0) }]
+            };
+            sensors.push(created);
+            tuned.add(created);
+            notes.push(`${created.Name} added: ${label} limit ${limit} \u00b0C`);
+            return;
+        }
+        const { celsius, scale } = thermalJsonThresholds(existing);
+        const pidIndex = thermalJsonPidIndex(existing);
+        const earlyIndex = celsius.findLastIndex((value, index) => index < pidIndex && Number.isFinite(value));
+        const thresholds = celsius.slice();
+        thresholds[pidIndex] = limit;
+        // The earlier threshold only switches the sensor to PassiveDelay; it keeps its distance from the limit.
+        if (earlyIndex >= 0) thresholds[earlyIndex] = limit - (celsius[pidIndex] - celsius[earlyIndex]);
+        const ascending = thresholds.filter(Number.isFinite).every((value, index, all) => !index || value > all[index - 1]);
+        if (!ascending) {
+            notes.push(`${existing.Name} not changed: ${label} limit ${limit} \u00b0C does not fit between its other thresholds`);
+            return;
+        }
+        [pidIndex, earlyIndex].filter((index) => index >= 0).forEach((index) => {
+            // Thresholds stay in the sensor's own unit and notation.
+            const value = Math.round(thresholds[index] * scale * 1000) / 1000;
+            existing.HotThreshold[index] = typeof existing.HotThreshold[index] === 'string' ? `${value}` : value;
+        });
+        Object.entries(pidValues(scale)).forEach(([name, value]) => {
+            if (!Array.isArray(existing.PIDInfo[name])) existing.PIDInfo[name] = Array(7).fill('NaN');
+            existing.PIDInfo[name][pidIndex] = value;
+        });
+        ['K_Io', 'K_Iu'].forEach((name) => { if (Array.isArray(existing.PIDInfo[name])) existing.PIDInfo[name][pidIndex] = 0; });
+        existing.PIDInfo.I_Default = 0;
+        existing.PassiveDelay = stepMs;
+        Object.assign(bindingOf(existing), { MaxThrottleStep: 1, MaxReleaseStep: 1 });
+        tuned.add(existing);
+        notes.push(`${existing.Name}: ${label} limit ${limit} \u00b0C`);
+    });
+    if (!Array.isArray(updated.Sensors)) updated.Sensors = Object.fromEntries(sensors.map((sensor) => [sensor.Name, sensor]));
+
+    // Other sensors that drive the same device now move through the new State2Power entries.
+    const others = sensors.filter((sensor) => bindingOf(sensor) && !tuned.has(sensor));
+    others.forEach((sensor) => {
+        const binding = bindingOf(sensor);
+        ['LimitInfo', 'CdevCeiling'].forEach((name) => {
+            if (Array.isArray(binding[name])) binding[name] = binding[name].map((value) => (typeof value === 'number' && value >= states.length ? states.length - 1 : value));
+        });
+    });
+    if (others.length) notes.push(`also uses ${device.Name}: ${others.map((sensor) => sensor.Name).join(', ')}`);
+    return { changed: true, config: updated, summary: notes.join('; ') };
+}
+
+// The Thermal HAL JSON an Auto Tune result recommends, or the reason the device's JSON stays as it is.
+// A PL1 MAX above PL1 MIN becomes the Thermal HAL's throttle range; otherwise only its power-cap maximum is lowered.
+function buildAutoTuneThermalJson(power, limits) {
+    const config = JSON.parse(thermalJsonLoadedText);
+    const pl1 = power.recommendedPl1Watts;
+    return Number.isFinite(power.pl1MinWatts) && pl1 > power.pl1MinWatts + 0.001
+        ? buildStepwisePl1Config(config, { pl1MaxWatts: pl1, pl1MinWatts: power.pl1MinWatts, limits: limits || {} })
+        : buildTunedPowerCapConfig(config, pl1);
+}
+
 function openTunedThermalJson() {
-    const pl1 = autoTuneResult?.power?.recommendedPl1Watts;
-    if (!Number.isFinite(pl1)) return alert('Run Auto Tune to completion first.');
-    if (!thermalJsonLoadedText) return alert('Load the Thermal HAL JSON from the device first (Manual Tune, Thermal HAL JSON).');
-    const result = buildTunedPowerCapConfig(JSON.parse(thermalJsonLoadedText), pl1);
-    if (!result.changed) return alert(result.reason);
+    const power = autoTuneResult?.power;
+    if (!Number.isFinite(power?.recommendedPl1Watts)) return alert('Complete Auto Tune first.');
+    if (!thermalJsonLoadedText) return alert('Load the device Thermal HAL JSON first.');
+    const result = buildAutoTuneThermalJson(power, autoTuneResult.limits);
     const editor = document.getElementById('thermal-json-editor');
     if (!editor) return;
-    editor.value = JSON.stringify(result.config, null, 2);
+    // A result that needs no change still opens the device's JSON, with the reason it stays as it is.
+    editor.value = JSON.stringify(result.changed ? result.config : JSON.parse(thermalJsonLoadedText), null, 2);
     thermalJsonPreviewOnly = false;
     openThermalJsonEditor(false);
-    const message = `Tuned Thermal HAL JSON is in the editor for review (${result.summary}). Nothing is written until you press Save to Device.`;
+    const message = result.changed
+        ? `Tuned Thermal HAL JSON is in the editor for review (${result.summary}). Nothing is written until you press Save to Device.`
+        : `The recommended Thermal HAL JSON is the same as the device's. ${result.reason}`;
     setThermalJsonStatus(message);
     appendConsole(`[Auto Tune] ${message}`);
 }
@@ -3314,58 +3953,224 @@ function updateAutoTuneObjectiveHint() {
     hintEl.innerHTML = hints[objective] || hints.balanced;
 }
 
-function startAutoTuneDryRun() {
-    if (!isDeviceConnected) return alert('Connect device first!');
+function requestLocalAutoTuneStatus() {
+    if (socket.readyState !== 1) return;
+    if (localAutoTuneStatus?.mode === 'device' && connectedDeviceTarget) sendBackendCommand(['DEVICE_AUTOTUNE_STATUS', connectedDeviceTarget]);
+    else if (isLocalTarget(connectedDeviceTarget)) sendBackendCommand(['LOCAL_AUTOTUNE_STATUS']);
+}
+
+function requestDeviceAutoTuneStatus(target) {
+    if (socket.readyState !== 1 || !target || isLocalTarget(target)) return;
+    deviceAutoTuneStatusTarget = target;
+    if (deviceAutoTuneStatusTimeout !== null) clearTimeout(deviceAutoTuneStatusTimeout);
+    deviceAutoTuneStatusTimeout = setTimeout(() => {
+        completeDeviceAutoTuneStatusCheck(target, false);
+        appendConsole('[Auto Tune] Device status check timed out; resuming live monitoring.');
+    }, 12000);
+    sendBackendCommand(['DEVICE_AUTOTUNE_STATUS', target]);
+}
+
+function requestDeviceStayAwake(target, onComplete) {
+    if (pendingAutoTuneStayAwake) return;
+    const requestId = `autotune-${Date.now()}-${++autoTuneStayAwakeRequestCounter}`;
+    const button = document.getElementById('auto-tune-start-button');
+    if (button) {
+        button.disabled = true;
+        button.innerText = 'Checking Device Power';
+    }
+    const timeout = setTimeout(() => {
+        if (pendingAutoTuneStayAwake?.requestId !== requestId) return;
+        pendingAutoTuneStayAwake = null;
+        if (button) { button.disabled = false; button.innerText = 'Start Auto Tune'; }
+        appendConsole('[Power] Stay-awake check timed out; Auto Tune was not started.');
+        onComplete(false);
+    }, 10000);
+    pendingAutoTuneStayAwake = { requestId, target, timeout, button, onComplete };
+    sendBackendCommand(['DEVICE_STAY_AWAKE', target, requestId]);
+}
+
+function handleDeviceStayAwakeOutput(rawLog) {
+    const match = rawLog.match(/TPTS_DEVICE_STAY_AWAKE_(OK|ERROR):([^:\r\n]+):([^\r\n]*)/);
+    if (!match) return false;
+    const success = match[1] === 'OK';
+    appendConsole(`[Power] ${success ? match[3] : `Could not enable stay-awake: ${match[3]}`}`);
+    const pending = pendingAutoTuneStayAwake;
+    if (!pending || pending.requestId !== match[2]) return true;
+    clearTimeout(pending.timeout);
+    pendingAutoTuneStayAwake = null;
+    if (pending.button) {
+        pending.button.disabled = false;
+        pending.button.innerText = 'Start Auto Tune';
+    }
+    const stillOnTarget = isDeviceConnected && connectedDeviceTarget === pending.target;
+    pending.onComplete(success && stillOnTarget);
+    return true;
+}
+
+function completeDeviceAutoTuneStatusCheck(target, active) {
+    if (!target || target !== deviceAutoTuneStatusTarget) return;
+    if (deviceAutoTuneStatusTimeout !== null) clearTimeout(deviceAutoTuneStatusTimeout);
+    deviceAutoTuneStatusTimeout = null;
+    deviceAutoTuneStatusTarget = '';
+    if (!active && isDeviceConnected && !isPipelineRunning && monitorTimer === null && Date.now() >= liveMonitorEarliestStart) {
+        startLiveTelemetryLoop();
+        renderMonitorButton(false);
+    }
+}
+
+function handleLocalAutoTuneStatus(rawLog) {
+    const errorMatch = rawLog.match(/TPTS_(LOCAL|DEVICE)_AUTOTUNE_ERROR:\s*([^\r\n]+)/);
+    if (errorMatch) {
+        if (errorMatch[1] === 'DEVICE') {
+            // The check made on connecting only looks for a run to resume; a device that cannot answer has none to show.
+            const connectCheck = Boolean(deviceAutoTuneStatusTarget) && deviceAutoTuneStatusTarget === connectedDeviceTarget;
+            completeDeviceAutoTuneStatusCheck(connectedDeviceTarget, false);
+            if (connectCheck) {
+                appendConsole(`[Auto Tune] Device backend status unavailable: ${errorMatch[2]}`);
+                return true;
+            }
+            switchSidebarTab('autotune', false);
+        }
+        const wasManaged = Boolean(autoTuneSession?.localManaged);
+        localAutoTuneStatus = { active: false, mode: errorMatch[1].toLowerCase(), status: 'failed', message: errorMatch[2] };
+        if (localAutoTuneStatusPollTimer !== null) clearInterval(localAutoTuneStatusPollTimer);
+        localAutoTuneStatusPollTimer = null;
+        if (wasManaged) {
+            autoTuneSession = null;
+            if (isPipelineRunning) restoreAllUiToIdle();
+        }
+        const statusEl = document.getElementById('auto-tune-status');
+        if (statusEl) statusEl.innerText = `Auto Tune NOT RUNNING · failed to start · ${errorMatch[2]}`;
+        appendConsole(`[Auto Tune] NOT RUNNING · failed to start · ${errorMatch[2]}`);
+        return true;
+    }
+    const match = rawLog.match(/TPTS_(LOCAL|DEVICE)_AUTOTUNE_STATUS:(\{[^\r\n]*\})/);
+    if (!match) return false;
+    let status;
+    try { status = { ...JSON.parse(match[2]), mode: match[1].toLowerCase() }; }
+    catch (error) { appendConsole(`[Auto Tune] Could not parse device status: ${error.message}`); return true; }
+    const previousStatus = localAutoTuneStatus;
+    const wasManaged = Boolean(autoTuneSession?.localManaged);
+    localAutoTuneStatus = status;
+    if (status.mode === 'device' && status.active && !wasManaged) switchSidebarTab('autotune', false);
+
+    if (status.active) {
+        if (status.sessionId && previousStatus?.sessionId !== status.sessionId) {
+            appendConsole(`[Auto Tune] ${formatAutoTuneTimeline(status.startedAt, status.runs, status.durationSeconds)}.`);
+        }
+        if (status.mode === 'device') completeDeviceAutoTuneStatusCheck(connectedDeviceTarget, true);
+        if (!wasManaged) autoTuneSession = { localManaged: true };
+        if (!isPipelineRunning) lockGlobalUiForPipeline(false);
+        const statusEl = document.getElementById('auto-tune-status');
+        const temps = Object.entries(status.temperatures || {}).map(([sensor, value]) => `${sensor} ${formatTuneValue(value, 1, '°C')}`).join(' · ');
+        const progress = status.status === 'cooldown' ? status.message : `run ${status.run}/${status.runs}`;
+        const timeline = formatAutoTuneTimeline(status.startedAt, status.runs, status.durationSeconds);
+        if (statusEl) statusEl.innerText = `Android ${status.mode} · ${progress} · PL1 ${formatPowerWatts(status.currentPl1)} W · ${timeline}${temps ? ` · ${temps}` : ''}`;
+        if (localAutoTuneStatusPollTimer === null) localAutoTuneStatusPollTimer = setInterval(requestLocalAutoTuneStatus, 3000);
+        return true;
+    }
+
+    if (localAutoTuneStatusPollTimer !== null) clearInterval(localAutoTuneStatusPollTimer);
+    localAutoTuneStatusPollTimer = null;
+    const finished = ['completed', 'stopped', 'failed', 'restore_failed', 'interrupted'].includes(status.status);
+    const timelineEndLabel = status.status === 'interrupted' ? 'interrupted'
+        : status.status === 'failed' || status.status === 'restore_failed' ? 'ended' : 'finished';
+    if (wasManaged) {
+        autoTuneSession = null;
+        if (isPipelineRunning) restoreAllUiToIdle();
+    }
+    const runs = Array.isArray(status.completed) ? status.completed.map((run) => ({ ...run, finalPl1: run.endPl1 })) : [];
+    const finishedAt = finished ? (status.updatedAt ? Date.parse(status.updatedAt) : Date.now()) : null;
+    const finalTimeline = finishedAt
+        ? formatAutoTuneTimeline(status.startedAt, status.runs, status.durationSeconds, finishedAt, timelineEndLabel)
+        : '';
+    const finalState = status.status === 'interrupted' ? 'NOT RUNNING · INTERRUPTED'
+        : status.status === 'failed' || status.status === 'restore_failed' ? 'NOT RUNNING · FAILED'
+        : status.status === 'stopped' ? 'STOPPED' : status.status === 'completed' ? 'COMPLETE' : status.status;
+    const finalMessage = `Auto Tune ${finalState} · ${runs.length}/${status.runs || 0} runs · ${finalTimeline}${status.currentPl1 ? ` · PL1 ${formatPowerWatts(status.currentPl1)} W` : ''}${status.message ? ` · ${status.message}` : ''}`;
+    if (finished && status.sessionId && (previousStatus?.active || previousStatus?.sessionId !== status.sessionId)) appendConsole(finalMessage);
+    if (status.status && status.status !== 'idle' && runs.length) {
+        const session = {
+            runs: status.runs, completed: runs, startingPl1: status.startingPl1,
+            restorePl1Watts: status.restorePl1, workloads: status.workloads || [],
+            duration: status.durationSeconds, startedAt: status.startedAt ? Date.parse(status.startedAt) : Date.now(),
+            finishedAt,
+            timelineEndLabel,
+            thresholds: status.thresholds || {}, socWindowSeconds: status.socWindowSeconds,
+            fanText: status.fanText || 'Automatic'
+        };
+        const summary = renderAutoTuneSession(session, true);
+        autoTuneResult = {
+            schemaVersion: 1, profileName: `local-auto-tune-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+            source: 'tpts-auto-tune', fanControl: status.fanText, workloads: status.workloads || [], runs, runsRequested: status.runs,
+            runsCompleted: summary.finishedRuns, settled: summary.settled,
+            power: { startingPl1Watts: status.startingPl1, recommendedPl1Watts: summary.recommendedPl1, finalPl1Watts: runs.at(-1)?.finalPl1 ?? null, pl2Watts: status.pl2 }
+        };
+    }
+    const statusEl = document.getElementById('auto-tune-status');
+    if (statusEl && status.status && status.status !== 'idle') statusEl.innerText = finalMessage;
+    if (status.mode === 'device') completeDeviceAutoTuneStatusCheck(connectedDeviceTarget, false);
+    return true;
+}
+
+function startAutoTuneDryRun(options = {}) {
+    if (!isDeviceConnected) return alert('Connect a device first.');
+    if (localAutoTuneStatus?.active && ['local', 'device'].includes(localAutoTuneStatus.mode)) {
+        sendBackendCommand(localAutoTuneStatus.mode === 'device'
+            ? ['STOP_DEVICE_AUTOTUNE', connectedDeviceTarget]
+            : ['STOP_LOCAL_AUTOTUNE']);
+        setAutoTuneStatus('Stopping Auto Tune; restoring PL1...');
+        return;
+    }
     if (isPipelineRunning) {
         if (autoTuneSession) return startThermalPipeline();
         return;
     }
+    // This page drives the plan, and Android suspends it while a workload is in front.
+    if (isLocalTarget(connectedDeviceTarget)) return alert('Auto Tune runs from TPTS on a computer. Connect to this device from a PC.');
     const thresholds = getThermalTuneThresholds();
-    if (Object.values(thresholds).some((value) => !Number.isFinite(value) || value < 1 || value > 120)) return alert('Set valid SOC, TSR0, and TSR1 temperature limits.');
-    const control = getThermalTuneControlSettings();
-    if (!Number.isFinite(control.stepWatts) || control.stepWatts < 0.125 || !Number.isFinite(control.minimumPl1Watts) || control.minimumPl1Watts < 0.125 || !Number.isFinite(control.settleSeconds) || control.settleSeconds < 5) return alert('Set valid Auto Tune PL1 step, minimum PL1, and recovery hold values.');
+    if (Object.values(thresholds).some((value) => !Number.isFinite(value) || value < 1 || value > 120)) return alert('Check the SoC, TSR0, and TSR1 limits.');
     const pl1Input = document.getElementById('tune-pl1');
-    const pl1 = getAutoTuneStartingPl1();
-    const pl2 = Number(document.getElementById('tune-pl2')?.value);
-    if (![pl1, pl2].every((value) => Number.isFinite(value) && value > 0)) return alert('Set PL1 and PL2 before starting Auto Tune.');
-    if (control.minimumPl1Watts > pl1) return alert('Minimum PL1 must not exceed the starting PL1.');
-    if (isGeekbenchMode()) return alert('Auto Tune adjusts PL1 during the run, which would distort Geekbench scores. Switch the Stress Test mode to Stress Workloads first.');
+    const pl2Input = document.getElementById('tune-pl2');
+    const startPl1 = getAutoTuneStartingPl1();
+    const pl2 = Number(pl2Input?.value);
+    if (![startPl1, pl2].every((value) => Number.isFinite(value) && value > 0)) return alert('Set PL1 and PL2 first.');
+    if (![tuningDefaults.pl1, tuningDefaults.pl2].every((value) => Number.isFinite(value) && value > 0) || !tuningDefaultRegisters.msr610) return alert('Power defaults not ready. Wait for device sync.');
+    if (isGeekbenchMode()) return alert('Auto Tune is unavailable in Geekbench mode.');
     const workloads = getSelectedWorkloads();
-    if (!workloads.length) return alert('Select at least one stress workload.');
-    const runs = getAutoTuneRunCount();
-    if (!runs) return alert('Set the number of Auto Tune runs between 1 and 20.');
-    const duration = Number(document.getElementById('duration')?.value || 60);
-    const localController = isLocalTarget(connectedDeviceTarget);
-    const controller = localController ? 'Android device' : 'computer';
-    const screenNote = localController ? 'Keep the screen on.' : 'The screen may turn off.';
-    if (!confirm(`Auto Tune (${runs} runs): Keep the ${controller} awake and this page open. ${screenNote} Sleep or disconnect may stop it. Continue?`)) return;
-    const priorPl1 = pl1Input.value;
-    const priorPl1UserEdited = pl1Input.dataset.userEdited === '1';
-    pl1Input.value = formatPowerWatts(pl1);
-    if (applyPowerLimits() !== true) {
-        pl1Input.value = priorPl1;
-        syncAutoTuneStartHint();
+    if (!workloads.length) return alert('Select a workload.');
+    const fishCount = Number(document.getElementById('aquarium-fish-count')?.value || 30000);
+    if (workloads.includes('aquarium') && (!Number.isInteger(fishCount) || fishCount < 1 || fishCount > 30000)) return alert('Fish count must be 1–30,000.');
+    if (!options.confirmed && !confirm(`Run Auto Tune from this computer? About ${formatAutoTuneDuration(estimateAutoTuneSeconds(false))}. Keep TPTS open and the computer awake.`)) return;
+    if (!options.stayAwakeConfirmed) {
+        const target = connectedDeviceTarget;
+        requestDeviceStayAwake(target, (ready) => {
+            if (!ready) return setAutoTuneStatus('Stay-awake was not confirmed. Auto Tune not started.');
+            startAutoTuneDryRun({ confirmed: true, stayAwakeConfirmed: true });
+        });
         return;
     }
-    syncAutoTuneStartHint();
     autoTuneSession = {
-        runs, thresholds, workloads, duration, control, pl2, startingPl1: pl1,
-        restorePl1Watts: Number(priorPl1), restorePl1Input: priorPl1, restorePl1UserEdited: priorPl1UserEdited, startedAt: Date.now(),
-        socWindowSeconds: getThermalTuneSocWindowSeconds(), fanText: describeFanSetting().text, completed: [], cooldownTimer: null
+        stage: 'preparing', thresholds, workloads, fishCount, pl2, startPl1,
+        pl1Min: tuningDefaults.pl1, defaultPl2: tuningDefaults.pl2, pl1Max: null,
+        rerunBaseline: Boolean(document.getElementById('auto-tune-rerun-baseline')?.checked),
+        // undefined until the device answers; null means the baseline must be measured.
+        baseline: undefined, compare: null, phases: [], phaseIndex: -1,
+        restorePl1Watts: Number(pl1Input.value), restorePl1Input: pl1Input.value,
+        restorePl1UserEdited: pl1Input.dataset.userEdited === '1', restorePl2Input: pl2Input.value,
+        socWindowSeconds: getThermalTuneSocWindowSeconds(), fanText: describeFanSetting().text,
+        startedAt: Date.now(), timer: null, reportSamples: []
     };
     autoTuneResult = null;
+    autoTuneReport = null;
+    const reportButton = document.getElementById('auto-tune-report');
+    if (reportButton) reportButton.hidden = true;
     const resultEl = document.getElementById('auto-tune-result');
-    const summaryEl = document.getElementById('auto-tune-summary');
-    const stateEl = document.getElementById('auto-tune-result-state');
     if (resultEl) resultEl.hidden = true;
-    if (summaryEl) summaryEl.textContent = '';
-    if (stateEl) stateEl.textContent = 'Running';
     setAutoTuneActionsVisible(false);
-    beginAutoTuneRun();
-    startThermalPipeline();
-    if (!isPipelineRunning) return stopAutoTuneSession();
-    pipelineCountdownLabel = `Run 1/${runs}`;
-    renderPipelineCountdown();
+    beginPipelineUi();
+    autoTuneSession.timer = setInterval(tickAutoTuneFlow, 1000);
+    continueAutoTuneSetup();
 }
 
 function finishLegacyAutoTuneDryRun() {
@@ -3416,38 +4221,48 @@ function finishLegacyAutoTuneDryRun() {
     autoTuneDryRun = null;
 }
 
-// Records the run that just ended. Returns true when another run follows, so the pipeline lock must stay.
-function finishAutoTuneDryRun(aborted = false) {
+// Records the Auto Tune step whose pipeline just ended. Returns true while the plan continues, so the pipeline lock must stay.
+function finishAutoTuneDryRun() {
     const session = autoTuneSession;
-    const run = autoTuneDryRun;
-    autoTuneDryRun = null;
-    if (!session || !run) return false;
-    const pl1Changes = run.adjustments.map((adjustment) => adjustment.pl1After - adjustment.pl1Before);
-    session.completed.push({
-        run: run.runIndex,
-        aborted,
-        startPl1: run.runStartPl1,
-        finalPl1: Number(document.getElementById('tune-pl1')?.value),
-        reductions: pl1Changes.filter((change) => change < 0).length,
-        recoveries: pl1Changes.filter((change) => change > 0).length,
-        peaks: { ...thermalTunePeaks },
-        adjustments: run.adjustments
-    });
-    if (!aborted && session.completed.length < session.runs) {
-        renderAutoTuneSession(session, false);
-        startAutoTuneCooldown();
+    if (!session || session.localManaged) return false;
+    const phase = session.phases[session.phaseIndex];
+    if (!phase || phase.kind === 'cooldown') return true;
+    const label = AUTO_TUNE_STEP_LABELS[phase.kind];
+    phase.finishedAt = Date.now();
+    if (phase.kind === 'baseline' || phase.kind === 'compare') {
+        finishGeekbenchRun();
+        phase.scores = readAutoTuneGeekbenchScores(phase.geekbenchRun);
+        if (!phase.scores) return failAutoTuneFlow(`${label} returned no Single-Core and Multi-Core scores.`);
+        const scores = { ...phase.scores, gpuApi: AUTO_TUNE_PLAN.geekbench.gpu, pl1Watts: phase.pl1Watts };
+        if (phase.kind === 'baseline') {
+            session.baseline = { ...scores, pl2Watts: session.defaultPl2, recordedAt: new Date(phase.finishedAt).toISOString() };
+            saveAutoTuneBaseline(session.baseline);
+        } else {
+            session.compare = scores;
+        }
+    } else {
+        const run = autoTuneDryRun;
+        autoTuneDryRun = null;
+        phase.result = summarizeAutoTuneWorkload(run, thermalTunePeaks, phase.finishedAt);
+        if (phase.result.elapsedSeconds < AUTO_TUNE_PLAN.workloadSeconds - 10) {
+            phase.result.aborted = true;
+            return failAutoTuneFlow(`${label} ended after ${phase.result.elapsedSeconds}s instead of ${AUTO_TUNE_PLAN.workloadSeconds}s.`);
+        }
+        if (phase.kind === 'search') session.pl1Max = phase.result.pl1Max;
+    }
+    if (session.phaseIndex + 1 < session.phases.length) {
+        startNextAutoTunePhase();
         return true;
     }
-    autoTuneSession = null;
-    finalizeAutoTuneSession(session);
+    endAutoTuneFlow(session);
     return false;
 }
 
 function exportAutoTuneProfile() {
     if (!autoTuneResult) {
         const statusEl = document.getElementById('auto-tune-status');
-        if (statusEl) statusEl.innerText = 'No generated reference is available yet. Please refer to the device default thermal JSON.';
-        return alert('No generated reference is available yet. Please refer to the device default thermal JSON.');
+        if (statusEl) statusEl.innerText = 'No Auto Tune result yet.';
+        return alert('No Auto Tune result yet.');
     }
     const blob = new Blob([JSON.stringify(autoTuneResult, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -3456,6 +4271,17 @@ function exportAutoTuneProfile() {
     link.download = `${autoTuneResult.profileName}.json`;
     link.click();
     URL.revokeObjectURL(url);
+}
+
+function printAutoTuneReport() {
+    if (!autoTuneReport) return alert('No Auto Tune report is available.');
+    const reportWindow = window.open('', '_blank');
+    if (!reportWindow) return alert('The report window was blocked. Allow pop-ups for TPTS and try again.');
+    reportWindow.document.open();
+    reportWindow.document.write(buildAutoTuneReportHtml(autoTuneReport));
+    reportWindow.document.close();
+    reportWindow.focus();
+    reportWindow.print();
 }
 
 function buildThermalTuneDeviceConfig(reference) {
@@ -3479,15 +4305,15 @@ function buildThermalTuneDeviceConfig(reference) {
 
 function applyAutoTuneReference() {
     if (!autoTuneResult) {
-        return alert('No Thermal Tune JSON is available yet. Run Thermal Tune to completion first.');
+        return alert('Complete Auto Tune first.');
     }
-    if (!isDeviceConnected) return alert('Connect device first!');
-    const confirmed = confirm('Apply the generated Thermal Tune JSON to this connected device?\n\nThis will update thermal HAL policy, including cooling-device votes, and restart vendor.thermal-hal. The original default backup is kept for Restore Default.');
+    if (!isDeviceConnected) return alert('Connect a device first.');
+    const confirmed = confirm('Apply tuned Thermal HAL JSON? This changes device policy and restarts the Thermal HAL. The original backup is kept.');
     if (!confirmed) return;
     const editor = document.getElementById('thermal-json-editor');
     const pathEl = document.getElementById('thermal-json-path');
     if (!editor) return;
-    if (!pathEl?.value || pathEl.value === 'Not loaded') return alert('The connected device thermal JSON path is not available yet.');
+    if (!pathEl?.value || pathEl.value === 'Not loaded') return alert('Device JSON path not loaded.');
     editor.value = JSON.stringify(buildThermalTuneDeviceConfig(autoTuneResult), null, 2);
     thermalJsonPreviewOnly = false;
     showThermalJsonWorkspace();
@@ -3496,7 +4322,7 @@ function applyAutoTuneReference() {
 }
 
 function startLiveTelemetry() {
-    if (!isDeviceConnected) return alert("Connect device first!");
+    if (!isDeviceConnected) return alert('Connect a device first.');
     if (isPipelineRunning) return; 
 
     const consoleBox = document.getElementById('console');
@@ -3607,6 +4433,15 @@ const chartLabelFont = '10px Consolas';
 let chartWidth = 0; let chartHeight = 0;
 let canvasDisplayWidth = 0; let canvasDisplayHeight = 0;
 let hoveredIndex = -1;
+let chartRedrawFrame = null;
+
+function scheduleChartRedraw() {
+    if (chartRedrawFrame !== null) return;
+    chartRedrawFrame = requestAnimationFrame(() => {
+        chartRedrawFrame = null;
+        redrawChart();
+    });
+}
 
 function resizeChartCanvas() {
     if (!canvas) return;
@@ -3782,24 +4617,21 @@ function redrawChart() {
 function updateChart(newTemp) {
     if (!ctx || !chartingActive) return;
 
-    let smoothedTemp = null;
-    if (isMetricEnabled('soc-temp')) {
-        filterWindow.push(newTemp);
+    filterWindow.push(newTemp);
 
-        if (filterWindow.length > WINDOW_SIZE) filterWindow.shift();
+    if (filterWindow.length > WINDOW_SIZE) filterWindow.shift();
 
-        const sum = filterWindow.reduce((a, b) => a + b, 0);
-        smoothedTemp = Math.round((sum / filterWindow.length) * 10) / 10;
+    const sum = filterWindow.reduce((a, b) => a + b, 0);
+    const smoothedTemp = Math.round((sum / filterWindow.length) * 10) / 10;
 
-        tempHistory.push(smoothedTemp);
-        if (tempHistory.length > maxDataPoints) tempHistory.shift();
-    }
+    tempHistory.push(smoothedTemp);
+    if (tempHistory.length > maxDataPoints) tempHistory.shift();
     thermalZoneMetricKeys.forEach((zone) => {
-        if (isMetricEnabled(zone.metricKey)) zone.history.push(zone.latestTemperature ?? null);
+        zone.history.push(zone.latestTemperature ?? null);
         if (zone.history.length > maxDataPoints) zone.history.shift();
     });
 
-    redrawChart();
+    scheduleChartRedraw();
 }
 
 function scheduleChartUpdate(temperature) {
@@ -3833,6 +4665,18 @@ function recordTelemetrySample() {
         thermalZones: Object.fromEntries([...thermalZoneMetricKeys.values()].map((zone) => [zone.metricKey, zone.latestTemperature]))
     });
     if (telemetryLog.length > MAX_TELEMETRY_LOG_ROWS) telemetryLog.shift();
+    if (autoTuneSession && !autoTuneSession.localManaged && Array.isArray(autoTuneSession.reportSamples)) {
+        const zoneTemperatures = {};
+        thermalZoneMetricKeys.forEach((zone) => {
+            const name = zone.label.toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (name === 'tsr0' || name === 'tsr1') zoneTemperatures[name] = zone.latestTemperature ?? null;
+        });
+        autoTuneSession.reportSamples.push({
+            t: Date.now(), temp: latestSocTemp, tsr0: zoneTemperatures.tsr0 ?? null, tsr1: zoneTemperatures.tsr1 ?? null,
+            pkg: latestPackagePower, pl1: latestPl1, cpuFreqGhz: latestCpuFreqGhz,
+            fans: detectedFanRpms.slice(), tcc: latestTcc, prochot: latestProchot, powerLimit: latestPowerLimit
+        });
+    }
 }
 
 function updateThermalZoneChart(metricKey, temperature) {
@@ -3865,6 +4709,15 @@ const PL2_POWER_COLOR = '#fb923c';
 let powerDisplayWidth = 0;
 let powerDisplayHeight = 0;
 let powerHoveredIndex = -1;
+let powerChartRedrawFrame = null;
+
+function schedulePowerChartRedraw() {
+    if (powerChartRedrawFrame !== null) return;
+    powerChartRedrawFrame = requestAnimationFrame(() => {
+        powerChartRedrawFrame = null;
+        redrawPowerChart();
+    });
+}
 
 function resizePowerChartCanvas() {
     if (!powerCanvas) return;
@@ -4026,7 +4879,8 @@ function updatePowerChart(powerWatts) {
     if (gtPowerHistory.length > maxDataPoints) gtPowerHistory.shift();
     restPowerHistory.push(latestRestPower);
     if (restPowerHistory.length > maxDataPoints) restPowerHistory.shift();
-    redrawPowerChart();
+    if (typeof schedulePowerChartRedraw === 'function') schedulePowerChartRedraw();
+    else redrawPowerChart();
 }
 
 function initPowerChart() {
@@ -4075,6 +4929,9 @@ socket.onmessage = (event) => {
         const rawLog = `${res.output || res.message || ''}`;
         const lowOutput = rawLog.toLowerCase();
 
+        if (handleDeviceStayAwakeOutput(rawLog)) return;
+        if (handleLocalAutoTuneStatus(rawLog)) return;
+        if (handleAutoTuneBaselineOutput(rawLog)) return;
         if (processThermalJsonBackendOutput(rawLog)) return;
         if (processGeekbenchOutput(rawLog)) return;
         parseMsrUnits(rawLog);
@@ -4102,6 +4959,8 @@ socket.onmessage = (event) => {
                 ['pl1', 'pl2', 'pl4'].forEach((key, index) => { if (/^\d+$/.test(parts[index] || '')) tuningDefaultMmio[key] = parts[index]; });
             }
             const syncTokens = tuningSyncBuffer.match(/0x[0-9a-fA-F]+|[0-9a-fA-F]{6,16}/g) || [];
+            deviceZoneTrips = parseDeviceZoneTrips(tuningSyncBuffer);
+            applyAutoTuneLimitDefaults();
             tuningSyncInProgress = false;
             tuningSyncBuffer = '';
 
@@ -4148,6 +5007,7 @@ socket.onmessage = (event) => {
         }
 
         if (rawLog.includes('[TPTS] Starting automated thermal pipeline')) pipelineAwaitingStart = false;
+        if (autoTuneDryRun && rawLog.includes('Entering Full Stress Automation Pipeline Mode')) autoTuneDryRun.workloadStartedAt = Date.now();
 
         if (rawLog.trim().includes("[TPTS_SIGNAL_FORCE_UNLOCKED]") || rawLog.includes("FORCE_UNLOCKED")) {
             if (pipelineAwaitingStart && !pendingDeviceConnect) return;
@@ -4171,8 +5031,9 @@ socket.onmessage = (event) => {
         if (rawLog.includes('TPTS_LIVE_MONITOR_EXITED')) {
             if (monitorTimer !== null) {
                 monitorTimer = null;
+                if (localAutoTuneStatus?.active && ['local', 'device'].includes(localAutoTuneStatus.mode)) return;
                 setTimeout(() => {
-                    if (isDeviceConnected && monitorTimer === null) startLiveTelemetryLoop();
+                    if (isDeviceConnected && monitorTimer === null && !localAutoTuneStatus?.active) startLiveTelemetryLoop();
                 }, 2000);
             }
             return;
@@ -4515,6 +5376,7 @@ socket.onmessage = (event) => {
         const stressSampleComplete = raplSampleComplete || (!awaitingRaplSampleEnd && /^PKG_POWER_MW:\s*\d+/i.test(rawLog.trim()));
         if (isPipelineRunning && stressSampleComplete) {
             evaluateThermalTuneGuard();
+            tickAutoTuneFlow();
             recordVerifySample();
         }
         if (chartingActive && Date.now() >= telemetryHistoryReadyAt && ((awaitingRaplSampleEnd && raplSampleComplete) || (!awaitingRaplSampleEnd && (discoveredTemp !== null || rawLog.includes('TPTS_SAMPLE:'))))) {
@@ -4560,12 +5422,12 @@ socket.onmessage = (event) => {
         }
 
         if (lowOutput.includes("connected to") || lowOutput.includes("already connected")) {
+            const target = normalizeTarget(document.getElementById('ip')?.value || '');
+            if (!markDeviceConnected(target)) return;
             if (connectionTimeout !== null) {
                 clearTimeout(connectionTimeout);
                 connectionTimeout = null;
             }
-            isDeviceConnected = true;
-            connectedDeviceTarget = normalizeTarget(document.getElementById('ip')?.value || '');
             syncConnectionUi();
             resetTuningDefaultSyncState();
             resetThermalZoneMetrics();
@@ -4582,6 +5444,7 @@ socket.onmessage = (event) => {
 
             const currentTarget = normalizeTarget(document.getElementById('ip') ? document.getElementById('ip').value : '');
             if (currentTarget) {
+                sendAdb(['DEVICE_STAY_AWAKE', currentTarget, 'connection']);
                 appendConsole('[TPTS] Preparing device runtime (iotools/msr)...');
                 sendAdb(['PREPARE_DEVICE', currentTarget]);
                 appendConsole('[TPTS] Reading fan inventory (ectool pwmgetnumfans)...');
@@ -4589,11 +5452,13 @@ socket.onmessage = (event) => {
                 setTimeout(() => requestFanInventory(currentTarget), 1200);
                 requestDeviceProfile(currentTarget);
                 requestNetworkStatus(currentTarget);
+                if (!isLocalTarget(currentTarget)) requestDeviceAutoTuneStatus(currentTarget);
                 prefetchThermalJsonReference(currentTarget);
                 setTimeout(() => requestTuningDefaults(true), 350);
                 // Dashboard runs continuously at 1s from connect (independent of the button).
+                liveMonitorEarliestStart = Date.now() + 1300;
                 setTimeout(() => {
-                    if (isDeviceConnected && !isPipelineRunning && monitorTimer === null) {
+                    if (isDeviceConnected && !isPipelineRunning && !deviceAutoTuneStatusTarget && monitorTimer === null) {
                         startLiveTelemetryLoop();
                         renderMonitorButton(false);
                         appendConsole('[TPTS] Dashboard live (cards, 1s). Press Start Monitoring to draw curves.');

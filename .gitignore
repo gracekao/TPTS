@@ -1,6 +1,11 @@
 # Do not publish backend Go source/module files
 proxy/main.go
 proxy/geekbench.go
+proxy/device_autotune_bridge.go
+proxy/local_autotune.go
+proxy/local_autotune_test.go
+proxy/update_check.go
+proxy/update_check_test.go
 proxy/go.mod
 proxy/go.sum
 proxy/tpts_backend.exe~

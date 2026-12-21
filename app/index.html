@@ -15,15 +15,21 @@
         .brand { display:flex; align-items:center; gap:12px; font-weight:750; }
         .brand-mark { display:grid; place-items:center; width:34px; height:34px; border-radius:7px; background:var(--cyan); color:#081116; font-size:20px; }
         .brand small { display:block; margin-top:2px; color:var(--muted); font-size:10px; font-weight:600; text-transform:uppercase; }
+        .update-check { display:flex; flex-wrap:wrap; align-items:center; gap:7px; color:var(--muted); font-size:11px; }
+        .update-check button,.update-check a { width:auto; min-height:28px; margin:0; padding:4px 8px; border:1px solid var(--border); border-radius:5px; background:var(--deep); color:var(--text); font-size:11px; text-decoration:none; }
+        .update-check button:disabled { opacity:.6; cursor:wait; }
+        .update-check a { color:var(--cyan); }
+        .update-check a[hidden] { display:none; }
+        #update-status { max-width:320px; overflow-wrap:anywhere; }
         .connection-state { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12px; }
         .device-identity { color:#cbd0de; }
         .device-identity-value { color:var(--text); font-weight:700; }
         .status-dot { width:8px; height:8px; border-radius:50%; background:#ff4b59; box-shadow:0 0 10px rgba(255,75,89,.55); }
         #link-status { color:#ff6672; font-weight:700; }
         .page { display:none; padding:16px; }
-        .page.active { display:block; animation:page-in .25s ease-out; }
+        .page.active { display:block; }
         @keyframes page-in { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:translateY(0); } }
-        .dashboard-layout { display:grid; grid-template-columns:292px minmax(0,1fr); gap:16px; max-width:1600px; margin:0 auto; }
+        .dashboard-layout { display:grid; grid-template-columns:292px minmax(0,1fr); align-items:start; gap:16px; max-width:1600px; margin:0 auto; }
         .sidebar,.panel { min-width:0; background:var(--surface); border:1px solid var(--border); border-radius:8px; }
         .sidebar { background:none; border:0; padding:0; min-width:0; align-self:start; display:grid; grid-template-columns:minmax(0,1fr); gap:14px; }
         .sidebar-connect { padding:18px; }
@@ -39,7 +45,7 @@
         .monitor-tab:hover { color:#dce3f6; background:#161a2a; }
         .monitor-tab.active { z-index:1; background:var(--surface); color:#fff; box-shadow:inset 0 3px 0 var(--cyan); }
         .monitor-tab.active .tab-icon { opacity:1; }
-        .sidebar-tab-content { min-width:0; overflow-wrap:anywhere; padding:0 18px 18px; border:1px solid var(--border); border-radius:8px; background:var(--surface); animation:page-in .22s ease-out; }
+        .sidebar-tab-content { min-width:0; overflow-wrap:anywhere; padding:0 18px 18px; border:1px solid var(--border); border-radius:8px; background:var(--surface); }
         .page-head { padding:14px 0 13px; border-bottom:1px solid var(--border); }
         .page-index { display:block; margin-bottom:4px; color:var(--muted); font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
         .page-head h3 { margin:0; color:#fff; font-size:15px; }
@@ -71,7 +77,7 @@
         .thermal-list { display:grid; gap:10px; }
         .check-row { display:flex; align-items:center; justify-content:flex-start; gap:9px; margin:0; color:#b8c0d5; font-size:12px; }
         .check-row input { width:14px; height:14px; accent-color:var(--cyan); }
-        .dashboard-main { display:grid; grid-template-columns:minmax(0,1fr); gap:16px; min-width:0; }
+        .dashboard-main { display:grid; grid-template-columns:minmax(0,1fr); align-content:start; gap:16px; min-width:0; }
         .panel { padding:17px; }
         .panel-header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; min-width:0; overflow-wrap:anywhere; padding-bottom:12px; border-bottom:1px solid var(--border); }
         .panel-note { color:var(--muted); font-size:11px; }
@@ -158,6 +164,8 @@
         #tab-auto-tune input::placeholder { color:#aeb8d0; }
         #tab-auto-tune .thermal-json-status { color:#b8c4dc; }
         .auto-tune-step { grid-column:1/-1; }
+        .auto-tune-device-option:not([hidden]) { display:flex; align-items:center; gap:8px; margin:0 0 10px; color:#dce3f6; font-size:12px; }
+        .auto-tune-device-option input { width:16px; height:16px; margin:0; accent-color:#18ca70; }
         .auto-tune-result { display:grid; gap:9px; margin-top:13px; }
         .auto-tune-summary { min-width:0; overflow-wrap:anywhere; margin:0; color:#dce3f6; font:12px/1.55 Consolas,monospace; white-space:pre-wrap; }
         .auto-tune-summary .tune-over { color:#ff6672; font-weight:700; }
@@ -199,6 +207,7 @@
 <div class="app-shell">
     <header class="topbar">
         <div class="brand"><span class="brand-mark">⚡</span><span>TPTS<small>Thermal &amp; Power Tuning System</small></span></div>
+        <div class="update-check"><span id="update-version"></span><button id="update-check-button" type="button" onclick="checkForUpdates()">Check for Updates</button><span id="update-status" role="status" aria-live="polite"></span><a id="update-download" href="https://github.com/gracekao/TPTS/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer" hidden>Download main ZIP</a></div>
         <div class="connection-state"><span class="status-dot"></span>Device Status <span id="link-status">[Disconnected]</span></div>
         <div class="connection-state device-identity">Platform <span id="v-platform" class="device-identity-value">--</span>&nbsp;|&nbsp;Product <span id="v-product" class="device-identity-value">--</span></div>
     </header>
@@ -206,24 +215,24 @@
         <div class="dashboard-layout">
             <aside class="sidebar">
                 <div class="panel sidebar-connect">
-                <h2 class="sidebar-title"><span>⚡</span> Controls & Settings</h2>
+                <h2 class="sidebar-title"><span>⚡</span> Controls</h2>
                 <div class="section">
-                    <h4>⌁ Device Connection</h4>
-                    <div class="connect-row"><input type="text" id="ip" value="10.225.75.45" placeholder="10.225.75.45:5555 or local" onkeydown="if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); connectDevice(); }"><button class="primary-button" onclick="connectDevice()">Establish ADB Link</button></div>
+                    <h4>⌁ Connect Device</h4>
+                    <div class="connect-row"><input type="text" id="ip" value="10.225.75.45" placeholder="Device IP or local" onkeydown="if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); connectDevice(); }"><button class="primary-button" onclick="connectDevice()">Connect</button></div>
                 </div>
-                <p class="connection-ready-note" id="connection-ready-note">Enter the device IP, then establish the ADB link.</p>
+                <p class="connection-ready-note" id="connection-ready-note">Enter an Android IP or local.</p>
                 </div>
                 <div class="tab-pages" data-requires-connection>
-                <div class="monitor-tabs" role="tablist" aria-label="Dashboard pages"><button class="monitor-tab active" role="tab" aria-selected="true" data-sidebar-tab="live" onclick="switchSidebarTab('live')"><span class="tab-icon">📈</span>Live Monitor</button><button class="monitor-tab" role="tab" aria-selected="false" data-sidebar-tab="tuning" onclick="switchSidebarTab('tuning')"><span class="tab-icon">🎛</span>Manual Tune</button><button class="monitor-tab" role="tab" aria-selected="false" data-sidebar-tab="autotune" onclick="switchSidebarTab('autotune')"><span class="tab-icon">🔥</span>Stress &amp; Auto Tune</button></div>
+                <div class="monitor-tabs" role="tablist" aria-label="Dashboard pages"><button class="monitor-tab active" role="tab" aria-selected="true" data-sidebar-tab="live" onclick="switchSidebarTab('live')"><span class="tab-icon">📈</span>Live</button><button class="monitor-tab" role="tab" aria-selected="false" data-sidebar-tab="tuning" onclick="switchSidebarTab('tuning')"><span class="tab-icon">🎛</span>Manual</button><button class="monitor-tab" role="tab" aria-selected="false" data-sidebar-tab="autotune" onclick="switchSidebarTab('autotune')"><span class="tab-icon">🔥</span>Auto Tune</button></div>
                 <div id="sidebar-live" class="sidebar-tab-content" role="tabpanel">
-                <div class="page-head"><span class="page-index">Page 1 / 3</span><h3>📈 Live Monitor</h3><p>Watch live temperature, power, and fan data; export the CSV log.</p></div>
+                <div class="page-head"><h3>📈 Live Monitor</h3></div>
                 <div class="section">
                     <div class="monitor-control-row"><button class="primary-button btn-secondary" onclick="startLiveTelemetry()">Start Monitoring</button><span id="monitor-elapsed" class="monitor-elapsed">Monitor: 0s</span></div>
-                    <button class="success-button" onclick="exportTelemetryLog()" title="Exports one row per second since Start Monitoring was pressed.">⇩ Export CSV Log</button>
-                    <label class="check-row"><input type="checkbox" onchange="setTelemetryDebug(this.checked)"> Telemetry Debug Log</label>
+                    <button class="success-button" onclick="exportTelemetryLog()" title="Exports samples collected since monitoring started.">⇩ Export CSV</button>
+                    <label class="check-row"><input type="checkbox" onchange="setTelemetryDebug(this.checked)"> Debug Log</label>
                 </div>
                 <div class="section">
-                    <h4>⚠ Thermal Events</h4>
+                    <h4>⚠ Events</h4>
                     <div class="event-list" id="monitor-event-list">
                         <div class="event-row" data-event-row="tcc" title="OK: TCC thermal throttle is not active. ACTIVE: the CPU has reached its thermal control limit."><span>TCC Thermal Throttle</span><span class="event-state">OK</span></div>
                         <div class="event-row" data-event-row="prochot" title="OK: PROCHOT is not asserted. ACTIVE: the processor or platform is requesting emergency thermal throttling."><span>PROCHOT</span><span class="event-state">OK</span></div>
@@ -233,12 +242,12 @@
                         <details class="event-detail" id="clip-help" hidden>
                             <summary>What do these mean?</summary>
                             <p><b>OK (at max turbo)</b>: only MAX_TURBO_LIMIT / TURBO_ATTEN; the CPU runs as fast as allowed. Normal.</p>
-                            <p><b>Now</b>: limiting frequency at this sample. <b>(CPU2)</b> = only that core reported it; cores are read ~1 ms apart, so this usually means the reason just started or ended.</p>
-                            <p><b>Last 1s</b>: everything seen in the ~100 ms polls since the previous sample.</p>
-                            <p><b>History</b>: happened since boot, not current. TPTS never clears it.</p>
-                            <p><b>MSR 0x64F</b>: raw value; bits 0-13 now, bits 16-29 history.</p>
-                            <p><b>Concern?</b> MAX_TURBO_LIMIT, TURBO_ATTEN: no. PBM_PL1/PBM_PL2: expected under load. THERMAL, PROCHOT, RATL, VR_*: check cooling/power delivery.</p>
-                            <p>Full reference and a worked example: TPTS.md, section "Reading CPU Limit Reason".</p>
+                            <p><b>Now</b>: active at this sample. <b>(CPU2)</b>: reported by that core.</p>
+                            <p><b>Last 1s</b>: reasons seen since the prior sample.</p>
+                            <p><b>History</b>: events since boot; not current.</p>
+                            <p><b>MSR 0x64F</b>: raw status bits.</p>
+                            <p><b>Usually normal</b>: MAX_TURBO_LIMIT, TURBO_ATTEN, PBM_PL1/PL2 under load. Check THERMAL, PROCHOT, RATL, VR_*.</p>
+                            <p>Details: TPTS.md, "Reading CPU Limit Reason".</p>
                         </details>
                         <div class="event-row" data-event-row="temperature" title="OK: below 85 °C. HIGH: 85–91 °C. CRITICAL: 92 °C or higher, based on the primary package temperature sensor."><span>High Temperature</span><span class="event-state">OK</span></div>
                         <div class="event-row" data-event-row="fan" title="OK: a fan is detected and reporting RPM. CHECK FAN: temperature is at least 70 °C but all detected fans report 0 RPM."><span>Fan Status</span><span class="event-state">OK</span></div>
@@ -246,7 +255,7 @@
                     </div>
                 </div>
                 <div class="section">
-                    <h4>🌡 Live Dashboard Metrics</h4>
+                    <h4>🌡 Metrics</h4>
                     <div class="thermal-list" id="live-metric-options">
                         <label class="check-row"><input type="checkbox" data-metric="soc-temp" checked> SoC Temp</label>
                         <label class="check-row"><input type="checkbox" data-metric="cpu-freq"> CPU Freq</label>
@@ -261,43 +270,42 @@
                 </div>
                 </div>
                 <div id="sidebar-tuning" class="sidebar-tab-content" role="tabpanel" hidden>
-                    <div class="page-head"><span class="page-index">Page 2 / 3</span><h3>🎛 Manual Tune</h3><p>Set power limits, fan mode, and the thermal HAL JSON by hand.</p></div>
+                    <div class="page-head"><h3>🎛 Manual Tune</h3></div>
                     <div class="section" id="tab-tuning">
                         <h4>⚡ CPU Power Limits</h4>
-                        <p class="section-sub">Input = value to apply. <b>Now</b> = value the device is using.</p>
+                        <p class="section-sub">Set PL1/PL2. <b>Now</b> shows the effective limits.</p>
                         <div class="power-inputs">
                             <div class="form-group"><label title="Input: value applied by Apply Power Limits (starts at the saved system default). Right: value the device is using now.">PL1 <span class="current-hint" id="v-pl1">Now: -- W</span></label><div class="unit-field"><input type="number" id="tune-pl1" placeholder="--" min="0" step="0.125"><span class="unit">W</span></div></div>
                             <div class="form-group"><label title="Input: value applied by Apply Power Limits (starts at the saved system default). Right: value the device is using now.">PL2 <span class="current-hint" id="v-pl2">Now: -- W</span></label><div class="unit-field"><input type="number" id="tune-pl2" placeholder="--" min="0" step="0.125"><span class="unit">W</span></div></div>
                         </div>
-                        <div class="action-row"><button class="primary-button" onclick="applyPowerLimits()">Apply Power Limits</button><button class="secondary-button" onclick="resetPowerLimitsToSystemDefault()">Reset to System Default <span class="button-sub" id="pl-defaults-hint"></span></button></div>
+                        <div class="action-row"><button class="primary-button" onclick="applyPowerLimits()">Apply Limits</button><button class="secondary-button" onclick="resetPowerLimitsToSystemDefault()">Reset Defaults <span class="button-sub" id="pl-defaults-hint"></span></button></div>
                     </div>
                     <div class="section">
-                        <h4>♨ Fan Control <span class="current-hint" id="fan-count-hint" style="margin-left:auto">--</span></h4>
+                        <h4>♨ Fan <span class="current-hint" id="fan-count-hint" style="margin-left:auto">--</span></h4>
                         <p class="section-sub" id="fan-auto-hint">Connect a device to see what controls the fan.</p>
                         <div class="fan-rpm-rows" id="fan-rpm-rows" hidden></div>
-                        <div class="action-row"><button class="primary-button" id="fan-set-button" onclick="setFanHold()">Set Fan</button><button class="secondary-button" id="fan-auto-button" onclick="releaseFanHold()">Back to Automatic</button></div>
-                        <p class="section-sub" style="margin-top:6px">Set Fan holds the fan at this value. Run <b>Apply &amp; Verify</b> to confirm it: a passed run keeps the value, a failed or stopped run returns to the previous setting.</p>
+                        <div class="action-row"><button class="primary-button" id="fan-set-button" onclick="setFanHold()">Set Fan</button><button class="secondary-button" id="fan-auto-button" onclick="releaseFanHold()" title="Release the fan setting">Release Fan</button></div>
+                        <p class="section-sub" style="margin-top:6px"><b>Apply &amp; Verify</b> checks the fan setting. Pass keeps it; fail or stop restores the previous value.</p>
                     </div>
                     <div class="section" id="tab-thermal-json">
                         <h4>🧩 Thermal HAL JSON</h4>
-                        <p class="section-sub">Edit the Thermal HAL automatic fan curve and cooling-state votes in <code>thermal_info_config.json</code>.</p>
-                        <button class="primary-button" onclick="openThermalJsonEditor(true)">Load from Device &amp; Edit</button>
-                        <button class="secondary-button" onclick="openThermalJsonEditor(false)">Open Editor Only</button>
+                        <p class="section-sub">Edit the device's Thermal HAL fan policy.</p>
+                        <button class="primary-button" onclick="openThermalJsonEditor(true)">Load &amp; Edit</button>
+                        <button class="secondary-button" onclick="openThermalJsonEditor(false)">Open Editor</button>
                         <div class="thermal-json-status" id="thermal-json-status"></div>
                     </div>
                     <div class="section" id="tab-verify">
                         <h4>✔ Verify <span class="current-hint" id="verify-status" style="margin-left:auto">--</span></h4>
-                        <p class="section-sub">Applies the power limits above and runs a workload, then shows a <b>Run Result</b> comparing applied vs. observed values. PL1 only engages after its ~30–45 s time window, so keep at least 60 s. A fan value set above is tested as it is.</p>
-                        <p class="section-sub" id="verify-network-hint">Verify checks network access each time. Online: WebGL Aquarium + stressapptest. Offline: stressapptest.</p>
+                        <p class="section-sub">Applies limits and compares them with measured results. PL1 may take 30–45 s to engage; use 60 s or more. Tests the current fan setting.</p>
+                        <p class="section-sub" id="verify-network-hint">Online: Aquarium + stressapptest. Offline: stressapptest.</p>
                         <div class="form-group"><label for="verify-duration">Duration</label><div class="unit-field"><input type="number" id="verify-duration" value="60" min="30" max="3600"><span class="unit">sec</span></div></div>
                         <div class="action-row"><button class="success-button" id="verify-start-button" onclick="applyAndVerify()">Apply &amp; Verify</button></div>
                     </div>
                 </div>
                 <div id="sidebar-autotune" class="sidebar-tab-content" role="tabpanel" hidden>
-                    <div class="page-head"><span class="page-index">Page 3 / 3</span><h3>🔥 Stress &amp; Auto Tune</h3><p>Run a workload, optionally with automatic PL1 control, in three steps.</p></div>
+                    <div class="page-head"><h3>🔥 Stress &amp; Auto Tune</h3></div>
                     <div class="section" id="tab-stress-test">
                         <h4><span class="step-badge">1</span> Workload</h4>
-                        <p class="section-sub">Used by both Start buttons below.</p>
                         <div class="stress-mode" role="radiogroup" aria-label="Test mode">
                             <label><input type="radio" name="stress-mode" value="stress" checked onchange="toggleStressWorkloadOptions()"><span>Stress Workloads</span></label>
                             <label><input type="radio" name="stress-mode" value="geekbench" onchange="toggleStressWorkloadOptions()"><span>Geekbench 7</span></label>
@@ -306,10 +314,10 @@
                             <label class="stress-workload"><input type="checkbox" name="stress-workload" value="stressapptest" checked><span><strong>stressapptest</strong><small>CPU and memory workload</small></span></label>
                             <label class="stress-workload"><input type="checkbox" name="stress-workload" value="aquarium" checked onchange="toggleStressWorkloadOptions()"><span><strong>WebGL Aquarium</strong><small>Chrome, 60 FPS, 1024 × 1024 canvas</small></span></label>
                             <div class="fish-count-control"><label for="aquarium-fish-count">Fish count (min 1)</label><input id="aquarium-fish-count" aria-label="Number of Fish" type="number" min="1" step="1" value="30000" disabled></div>
-                            <div class="form-group"><label for="duration">Duration</label><div class="unit-field"><input type="number" id="duration" value="30" min="5" max="3600" oninput="renderAutoTunePlanHint()"><span class="unit">sec</span></div></div>
+                            <div class="form-group"><label for="duration">Duration</label><div class="unit-field"><input type="number" id="duration" value="30" min="5" max="3600"><span class="unit">sec</span></div></div>
                         </div>
                         <div class="stress-workloads" id="geekbench-mode-panel" hidden>
-                            <div class="gb-progress">Geekbench runs alone (no other stress workloads), offline with no upload. Telemetry records until the benchmark completes.</div>
+                            <div class="gb-progress">Runs alone, offline, with no upload. Telemetry continues until complete.</div>
                             <div class="geekbench-options">
                                 <div class="form-group"><label for="gb-cpu-mode">CPU Benchmark</label><select id="gb-cpu-mode" onchange="toggleStressWorkloadOptions()"><option value="all">Single + Multi-Core</option><option value="single">Single-Core</option><option value="multi">Multi-Core</option><option value="off">Off</option></select></div>
                                 <div class="form-group"><label for="gb-gpu-mode">GPU Benchmark</label><select id="gb-gpu-mode" onchange="toggleStressWorkloadOptions()"><option value="off">Off</option><option value="Vulkan">Vulkan</option><option value="OpenCL">OpenCL</option></select></div>
@@ -320,34 +328,29 @@
                     </div>
                     <div class="section" id="tab-auto-tune">
                         <h4><span class="step-badge">2</span> Auto Tune Limits <span class="current-hint" style="margin-left:auto">optional</span></h4>
-                        <p class="section-sub">Only used by <b>Start Auto Tune</b>. PL1 drops one step when a limit is exceeded and recovers after the hold. Each run starts from the PL1 the previous run ended with.</p>
+                        <p class="section-sub">Baseline Geekbench → find PL1 MAX → Geekbench at PL1 MAX → throttle profile. 30 min workloads, 15 min cooldowns.</p>
                         <p class="field-group-title">Temperature limits</p>
                         <div class="auto-tune-inputs">
-                            <div class="form-group"><label>SoC limit</label><div class="unit-field"><input id="auto-tune-soc-target" type="number" value="85" min="1" max="120"><span class="unit">°C</span></div></div>
+                            <div class="form-group"><label>SoC limit</label><div class="unit-field"><input id="auto-tune-soc-target" type="number" value="85" min="1" max="120" step="any" oninput="this.dataset.userEdited='1'"><span class="unit">°C</span></div></div>
                             <div class="form-group"><label>SoC averaging</label><div class="unit-field"><input id="auto-tune-soc-window" type="number" value="5" min="1" max="60" step="1"><span class="unit">sec</span></div></div>
-                            <div class="form-group"><label>TSR0 limit</label><div class="unit-field"><input id="auto-tune-tsr0-target" type="number" value="60" min="1" max="120"><span class="unit">°C</span></div></div>
-                            <div class="form-group"><label>TSR1 limit</label><div class="unit-field"><input id="auto-tune-tsr1-target" type="number" value="60" min="1" max="120"><span class="unit">°C</span></div></div>
+                            <div class="form-group"><label>TSR0 limit</label><div class="unit-field"><input id="auto-tune-tsr0-target" type="number" value="60" min="1" max="120" step="any" oninput="this.dataset.userEdited='1'"><span class="unit">°C</span></div></div>
+                            <div class="form-group"><label>TSR1 limit</label><div class="unit-field"><input id="auto-tune-tsr1-target" type="number" value="60" min="1" max="120" step="any" oninput="this.dataset.userEdited='1'"><span class="unit">°C</span></div></div>
                         </div>
-                        <p class="field-group-title">PL1 control</p>
-                        <div class="auto-tune-inputs">
-                            <div class="form-group"><label>Step</label><div class="unit-field"><input id="auto-tune-pl1-step" type="number" value="1" min="0.125" max="20" step="0.125"><span class="unit">W</span></div></div>
-                            <div class="form-group"><label>Minimum PL1</label><div class="unit-field"><input id="auto-tune-pl1-min" type="number" value="5" min="0.125" max="200" step="0.125"><span class="unit">W</span></div></div>
-                            <div class="form-group"><label>Recovery hold</label><div class="unit-field"><input id="auto-tune-settle-seconds" type="number" value="90" min="5" max="300" step="1" oninput="renderAutoTunePlanHint()"><span class="unit">sec</span></div></div>
-                            <div class="form-group"><label>Runs</label><div class="unit-field"><input id="auto-tune-runs" type="number" value="5" min="1" max="20" step="1" oninput="renderAutoTunePlanHint()"><span class="unit">runs</span></div></div>
-                        </div>
+                        <p class="section-sub" id="auto-tune-json-limits" hidden></p>
+                        <label class="check-row" title="Measures Geekbench at the system PL1 again instead of using the scores saved on the device."><input id="auto-tune-rerun-baseline" type="checkbox"> Re-run Geekbench baseline</label>
                         <p class="section-sub" id="auto-tune-plan-hint"></p>
-                        <p class="section-sub">Start PL1 uses the lower of the Manual Tune input and fresh effective Now: <span class="current-hint" id="auto-tune-start-pl1">-- W</span>. Auto Tune applies this limit before run 1.</p>
+                        <p class="section-sub">Start PL1, never below the system PL1: <span class="current-hint" id="auto-tune-start-pl1">-- W</span></p>
                     </div>
                     <div class="section" id="tab-run">
                         <h4><span class="step-badge" id="run-step-badge">3</span> Run</h4>
                         <p class="section-sub" id="run-settings-snapshot">Testing with: --</p>
                         <div class="run-option">
                             <button class="primary-button" id="stress-start-button" onclick="startThermalPipeline()">Start Stress Test</button>
-                            <p class="run-caption" id="stress-run-caption">Runs the workload only. Watch temperature, power, and throttle status.</p>
+                            <p class="run-caption" id="stress-run-caption">Workload only. Monitor temperature, power, and limits.</p>
                         </div>
                         <div class="run-option" id="auto-tune-run-option">
                             <button class="success-button" id="auto-tune-start-button" onclick="startAutoTuneDryRun()">Start Auto Tune</button>
-                            <p class="run-caption" id="auto-tune-run-caption">Repeats the workload for the set number of runs, lowering PL1 in steps when a limit is exceeded, then recommends a PL1.</p>
+                            <p class="run-caption" id="auto-tune-run-caption">Finds PL1 MAX and compares Geekbench scores. About 2 hours.</p>
                         </div>
                         <div id="pipeline-countdown">Countdown: --</div>
                         <div class="lamps"><div class="lamp-item"><span class="lamp" id="lamp-thermal"></span>TCC</div><div class="lamp-item"><span class="lamp" id="lamp-prochot"></span>PROCHOT</div><div class="lamp-item"><span class="lamp" id="lamp-power"></span>PL&nbsp;LIMIT</div></div>
@@ -364,7 +367,7 @@
             </aside>
             <section class="dashboard-main">
                 <div class="panel">
-                    <div class="panel-header"><h3 class="panel-title">📊 Live Data Dashboard</h3><span class="panel-note">Updates every 1 sec</span></div>
+                    <div class="panel-header"><h3 class="panel-title">📊 Live Data</h3><span class="panel-note">1 s updates</span></div>
                     <div class="metrics" id="live-metric-cards">
                         <div class="metric" data-metric-card="soc-temp" style="--accent:var(--data-temp)"><span class="metric-label">SoC Temp</span><strong id="v-temp" class="metric-value">-- °C</strong></div>
                         <div class="metric" data-metric-card="cpu-freq" style="--accent:var(--cyan)" hidden><span class="metric-label">CPU Freq</span><strong id="v-freq" class="metric-value">-- GHz</strong></div>
@@ -377,27 +380,27 @@
                         <div class="metric" data-metric-card="fan" style="--accent:var(--data-fan)"><span class="metric-label">Fan Speed (RPM)</span><strong id="v-fan" class="metric-value">--</strong></div>
                     </div>
                 </div>
-                <div class="panel" data-chart-panel="temperature"><div class="panel-header"><h3 class="panel-title">🌡 Live Temperature Chart (°C)</h3></div><div class="chart-wrap"><canvas id="trendChart"></canvas></div><div class="legend" id="temperature-chart-legend"></div></div>
-                <div class="panel" data-chart-panel="power"><div class="panel-header"><h3 class="panel-title">⚡ Live Power Chart (W)</h3></div><div class="chart-wrap"><canvas id="powerChart"></canvas></div><div class="legend"><span class="legend-item legend-package" data-power-legend="package-power">Package</span><span class="legend-item legend-pl1" data-power-legend="pl1-power">PL1</span><span class="legend-item legend-pl2" data-power-legend="pl2-power">PL2</span><span class="legend-item legend-ia" data-power-legend="ia-power">IA</span><span class="legend-item legend-gt" data-power-legend="gt-power">GT</span><span class="legend-item" style="color:#60a5fa" data-power-legend="rest-power">Rest</span></div></div>
+                <div class="panel" data-chart-panel="temperature"><div class="panel-header"><h3 class="panel-title">🌡 Temperature (°C)</h3></div><div class="chart-wrap"><canvas id="trendChart"></canvas></div><div class="legend" id="temperature-chart-legend"></div></div>
+                <div class="panel" data-chart-panel="power"><div class="panel-header"><h3 class="panel-title">⚡ Power (W)</h3></div><div class="chart-wrap"><canvas id="powerChart"></canvas></div><div class="legend"><span class="legend-item legend-package" data-power-legend="package-power">Package</span><span class="legend-item legend-pl1" data-power-legend="pl1-power">PL1</span><span class="legend-item legend-pl2" data-power-legend="pl2-power">PL2</span><span class="legend-item legend-ia" data-power-legend="ia-power">IA</span><span class="legend-item legend-gt" data-power-legend="gt-power">GT</span><span class="legend-item" style="color:#60a5fa" data-power-legend="rest-power">Rest</span></div></div>
                 <div class="panel" id="geekbench-result" hidden>
                     <div class="panel-header"><h3 class="panel-title">🏁 Geekbench Result</h3><span class="panel-note" id="geekbench-state">Idle</span></div>
                     <div class="gb-progress" id="geekbench-progress"></div>
                     <div class="gb-scores" id="geekbench-scores"></div>
                     <div id="geekbench-run-summary" class="gb-progress"></div>
-                    <details class="gb-details" open><summary>Workload details</summary><table class="gb-table" id="geekbench-workloads"></table></details>
-                    <p class="gb-subtitle">Session history</p>
+                    <details class="gb-details" open><summary>Workloads</summary><table class="gb-table" id="geekbench-workloads"></table></details>
+                    <p class="gb-subtitle">History</p>
                     <table class="gb-table" id="geekbench-history"></table>
                     <div class="auto-tune-actions" style="margin-top:12px"><button class="secondary-button" onclick="exportGeekbenchResults()">⇩ Download JSON</button></div>
                 </div>
                 <div class="panel thermal-json-panel" id="thermal-json-workspace" hidden>
-                    <div class="panel-header"><h3 class="panel-title">🧩 Thermal JSON Editor</h3><button class="copy-log-btn" onclick="hideThermalJsonEditor()" title="Hide Editor">Hide</button></div>
+                    <div class="panel-header"><h3 class="panel-title">🧩 Thermal JSON</h3><button class="copy-log-btn" onclick="hideThermalJsonEditor()" title="Hide editor">Hide</button></div>
                     <div class="thermal-json-meta">
-                        <div class="form-group"><label>Target File</label><input id="thermal-json-path" value="Not loaded" readonly></div>
-                        <div class="form-group"><label>Default Backup</label><input id="thermal-json-default-path" value="Not loaded" readonly></div>
+                        <div class="form-group"><label>Target</label><input id="thermal-json-path" value="Not loaded" readonly></div>
+                        <div class="form-group"><label>Default</label><input id="thermal-json-default-path" value="Not loaded" readonly></div>
                     </div>
-                    <textarea id="thermal-json-editor" spellcheck="false" placeholder="Load thermal_info_config.json from device..."></textarea>
+                    <textarea id="thermal-json-editor" spellcheck="false" placeholder="Thermal HAL JSON"></textarea>
                     <div class="thermal-json-actions">
-                        <button class="secondary-button" onclick="loadThermalJsonConfig()">Load from Device</button>
+                        <button class="secondary-button" onclick="loadThermalJsonConfig()">Load</button>
                         <button class="secondary-button" onclick="validateThermalJsonEditor()">Validate JSON</button>
                         <button class="primary-button" onclick="applyThermalJsonConfig()">Save to Device</button>
                         <button class="danger-button" onclick="restoreThermalJsonDefault()">Restore Default</button>
@@ -405,13 +408,13 @@
                 </div>
                 <div class="panel" id="auto-tune-result" hidden>
                     <div class="panel-header"><h3 class="panel-title" id="auto-tune-result-title">⚙ Run Result</h3><span class="panel-note" id="auto-tune-result-state">Dry run</span></div>
-                    <div class="auto-tune-result"><pre class="auto-tune-summary" id="auto-tune-summary"></pre><div class="auto-tune-actions"><button class="primary-button" id="auto-tune-apply" onclick="applyAutoTuneRecommendation()" hidden>Apply to Device</button><button class="secondary-button" id="auto-tune-json" onclick="openTunedThermalJson()" hidden>Review Tuned Thermal HAL JSON</button><button class="secondary-button" id="auto-tune-download" onclick="exportAutoTuneProfile()">Download Result JSON</button></div></div>
+                    <div class="auto-tune-result"><pre class="auto-tune-summary" id="auto-tune-summary"></pre><div class="auto-tune-actions"><button class="primary-button" id="auto-tune-apply" onclick="applyAutoTuneRecommendation()" hidden>Apply to Device</button><button class="secondary-button" id="auto-tune-json" onclick="openTunedThermalJson()" title="Review a Thermal HAL JSON tuned from this result" hidden>Review Tuned JSON</button><button class="secondary-button" id="auto-tune-download" onclick="exportAutoTuneProfile()">Download Result JSON</button><button class="secondary-button" id="auto-tune-report" onclick="printAutoTuneReport()" hidden>Print / Save PDF</button></div></div>
                 </div>
-                <div class="panel"><div class="panel-header"><h3 class="panel-title">› System Log</h3><button class="copy-log-btn" onclick="copyLog(this)" title="Copy Log">⧉ Copy</button></div><div id="console"></div></div>
+                <div class="panel"><div class="panel-header"><h3 class="panel-title">› Log</h3><button class="copy-log-btn" onclick="copyLog(this)" title="Copy log">⧉ Copy</button></div><div id="console"></div></div>
             </section>
         </div>
     </main>
 </div>
-<script>document.write('<script src="main.js?v=' + Date.now() + '"><\/script>');</script>
+<script>document.write('<script src="autotune_report.js?v=' + Date.now() + '"><\/script><script src="main.js?v=' + Date.now() + '"><\/script>');</script>
 </body>
 </html>
